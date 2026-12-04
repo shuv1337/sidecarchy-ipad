@@ -186,12 +186,14 @@ final class MTLSListenerTests: XCTestCase {
         let raw = c.rawBytes
         if !raw.isEmpty {
             XCTAssertEqual(raw.count, 7, "expected exact 7-byte TLS alert record, got \(raw.count) bytes: \(Hex.encode(raw))")
-            XCTAssertEqual(raw[0], 0x15, "expected TLS alert content type 0x15")
-            XCTAssertEqual(raw[1], 0x03, "expected TLS record major version 0x03")
-            XCTAssertTrue((0x01...0x03).contains(raw[2]), "expected TLS record minor version 0x01..0x03, got \(raw[2])")
-            XCTAssertEqual(raw[3], 0x00, "expected 2-byte alert length high byte 0x00")
-            XCTAssertEqual(raw[4], 0x02, "expected 2-byte alert length low byte 0x02")
-            XCTAssertTrue(raw[5] == 0x01 || raw[5] == 0x02, "expected TLS alert level warning/fatal, got \(raw[5])")
+            if raw.count == 7 {
+                XCTAssertEqual(raw[0], 0x15, "expected TLS alert content type 0x15")
+                XCTAssertEqual(raw[1], 0x03, "expected TLS record major version 0x03")
+                XCTAssertTrue((0x01...0x03).contains(raw[2]), "expected TLS record minor version 0x01..0x03, got \(raw[2])")
+                XCTAssertEqual(raw[3], 0x00, "expected 2-byte alert length high byte 0x00")
+                XCTAssertEqual(raw[4], 0x02, "expected 2-byte alert length low byte 0x02")
+                XCTAssertTrue(raw[5] == 0x01 || raw[5] == 0x02, "expected TLS alert level warning/fatal, got \(raw[5])")
+            }
         }
         XCTAssertTrue(c.frames.isEmpty)
     }
