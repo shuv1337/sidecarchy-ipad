@@ -182,11 +182,18 @@ final class MTLSListenerTests: XCTestCase {
         c.connection.send(content: Data("GET / HTTP/1.1\r\n\r\n".utf8), completion: .idempotent)
         wait(for: [rejected, c.terminal], timeout: 10)
         XCTAssertTrue(recorder.accepted().isEmpty)
-        // A plaintext peer may receive at most a TLS alert record (content type 0x15), never a pv-3 frame.
+        // A plaintext peer must receive either zero bytes or exactly one complete 7-byte TLS Alert record (no trailing bytes).
         let raw = c.rawBytes
-        XCTAssertTrue(raw.isEmpty || raw.first == 0x15, "unexpected bytes: \(Hex.encode(raw))")
-        XCTAssertNil(raw.range(of: Data("hello".utf8)))
-        XCTAssertTrue(c.frames.isEmpty || c.framingError != nil)
+        if !raw.isEmpty {
+            XCTAssertEqual(raw.count, 7, "expected exact 7-byte TLS alert record, got \(raw.count) bytes: \(Hex.encode(raw))")
+            XCTAssertEqual(raw[0], 0x15, "expected TLS alert content type 0x15")
+            XCTAssertEqual(raw[1], 0x03, "expected TLS record major version 0x03")
+            XCTAssertTrue((0x01...0x03).contains(raw[2]), "expected TLS record minor version 0x01..0x03, got \(raw[2])")
+            XCTAssertEqual(raw[3], 0x00, "expected 2-byte alert length high byte 0x00")
+            XCTAssertEqual(raw[4], 0x02, "expected 2-byte alert length low byte 0x02")
+            XCTAssertTrue(raw[5] == 0x01 || raw[5] == 0x02, "expected TLS alert level warning/fatal, got \(raw[5])")
+        }
+        XCTAssertTrue(c.frames.isEmpty)
     }
 
     // MARK: Profile enforcement (single leaf, P-256 SPKI, TLS 1.3 only)
