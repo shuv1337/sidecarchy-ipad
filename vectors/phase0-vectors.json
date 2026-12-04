@@ -1,0 +1,116 @@
+{
+  "schema": 1,
+  "spki_p256_prefix_hex": "3059301306072a8648ce3d020106082a8648ce3d030107034200",
+  "alpn_streaming": "sidecarchy-od/3",
+  "alpn_pairing": "sidecarchy-pair/1",
+  "id_domain": "sidecarchy-id-v1",
+  "pair_tag_domain": "sidecarchy-pair-tag-v1",
+  "identities": {
+    "sender": {
+      "label": "test-sender",
+      "test_only_warning": "DETERMINISTIC TEST VECTOR KEY \u2014 NEVER USE IN PRODUCTION",
+      "serial_hex": "0102030405060708090a0b0c0d0e0f10",
+      "raw_public_key_sec1_hex": "0443ec3091b254ba400772bb6ccfb723ca8484e595600aa1ce694d6b6a0e5c07a073fd34d82469680101d5a37d5a4900ce8fcf0754e2a28fbffa9f4e2e1f3a74ac",
+      "spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d0301070342000443ec3091b254ba400772bb6ccfb723ca8484e595600aa1ce694d6b6a0e5c07a073fd34d82469680101d5a37d5a4900ce8fcf0754e2a28fbffa9f4e2e1f3a74ac",
+      "spki_sha256_hex": "c6a45f8fa28547f8d657bef5f37e4860ba9c23b789162adac5ea86cb11fb586d",
+      "spki_sha256_b64url": "xqRfj6KFR_jWV771835IYLqcI7eJFiraxeqGyxH7WG0",
+      "spki_short_fp": "C6A4-5F8F",
+      "derived_id": "71beafee-a3c6-4603-9e88-d9cb23a8e969",
+      "san_dns": "71beafee-a3c6-4603-9e88-d9cb23a8e969.sidecarchy.local",
+      "cert_der_b64": "MIIBrTCCAVKgAwIBAgIQAQIDBAUGBwgJCgsMDQ4PEDAKBggqhkjOPQQDAjAVMRMwEQYDVQQDDApzaWRlY2FyY2h5MCAXDTI1MDEwMTAwMDAwMFoYDzk5OTkxMjMxMjM1OTU5WjAVMRMwEQYDVQQDDApzaWRlY2FyY2h5MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEQ+wwkbJUukAHcrtsz7cjyoSE5ZVgCqHOaU1rag5cB6Bz/TTYJGloAQHVo31aSQDOj88HVOKij7/6n04uHzp0rKOBgTB/MAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjBABgNVHREEOTA3gjU3MWJlYWZlZS1hM2M2LTQ2MDMtOWU4OC1kOWNiMjNhOGU5Njkuc2lkZWNhcmNoeS5sb2NhbDAKBggqhkjOPQQDAgNJADBGAiEAodCZR2vHo+wpItDHywHOa63stqr/6CdC+vhTvFNOc6oCIQDPrHac/qURuVxaQ/z/J+1SySkhGhP/q+3TzwiXvLMtnw==",
+      "cert_pem": "-----BEGIN CERTIFICATE-----\nMIIBrTCCAVKgAwIBAgIQAQIDBAUGBwgJCgsMDQ4PEDAKBggqhkjOPQQDAjAVMRMw\nEQYDVQQDDApzaWRlY2FyY2h5MCAXDTI1MDEwMTAwMDAwMFoYDzk5OTkxMjMxMjM1\nOTU5WjAVMRMwEQYDVQQDDApzaWRlY2FyY2h5MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEQ+wwkbJUukAHcrtsz7cjyoSE5ZVgCqHOaU1rag5cB6Bz/TTYJGloAQHV\no31aSQDOj88HVOKij7/6n04uHzp0rKOBgTB/MAwGA1UdEwEB/wQCMAAwDgYDVR0P\nAQH/BAQDAgeAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjBABgNVHREE\nOTA3gjU3MWJlYWZlZS1hM2M2LTQ2MDMtOWU4OC1kOWNiMjNhOGU5Njkuc2lkZWNh\ncmNoeS5sb2NhbDAKBggqhkjOPQQDAgNJADBGAiEAodCZR2vHo+wpItDHywHOa63s\ntqr/6CdC+vhTvFNOc6oCIQDPrHac/qURuVxaQ/z/J+1SySkhGhP/q+3TzwiXvLMt\nnw==\n-----END CERTIFICATE-----\n",
+      "private_key_pkcs8_der_b64": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgESIzRFVmd4iZAKq7zN3u/xEiM0RVZneImQCqu8zd7v+hRANCAARD7DCRslS6QAdyu2zPtyPKhITllWAKoc5pTWtqDlwHoHP9NNgkaWgBAdWjfVpJAM6PzwdU4qKPv/qfTi4fOnSs",
+      "private_key_pkcs8_pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgESIzRFVmd4iZAKq7\nzN3u/xEiM0RVZneImQCqu8zd7v+hRANCAARD7DCRslS6QAdyu2zPtyPKhITllWAK\noc5pTWtqDlwHoHP9NNgkaWgBAdWjfVpJAM6PzwdU4qKPv/qfTi4fOnSs\n-----END PRIVATE KEY-----\n"
+    },
+    "receiver": {
+      "label": "test-receiver",
+      "test_only_warning": "DETERMINISTIC TEST VECTOR KEY \u2014 NEVER USE IN PRODUCTION",
+      "serial_hex": "1112131415161718191a1b1c1d1e1f20",
+      "raw_public_key_sec1_hex": "0470c0ecf4c99697e60554e5f84b65f09c6cc2b61bd17def0c1d5c2d15564912a622ea62720832ffea4ea41806a2b1d7f68e122b916bb84660672e0b86a93696c1",
+      "spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d0301070342000470c0ecf4c99697e60554e5f84b65f09c6cc2b61bd17def0c1d5c2d15564912a622ea62720832ffea4ea41806a2b1d7f68e122b916bb84660672e0b86a93696c1",
+      "spki_sha256_hex": "20a251fd34b57701c06df1b2ba72fde34fb64011bc32fac8c8e8f7491bbdc906",
+      "spki_sha256_b64url": "IKJR_TS1dwHAbfGyunL940-2QBG8MvrIyOj3SRu9yQY",
+      "spki_short_fp": "20A2-51FD",
+      "derived_id": "22e83a66-354d-47ec-b557-f3e913d9ecbb",
+      "san_dns": "22e83a66-354d-47ec-b557-f3e913d9ecbb.sidecarchy.local",
+      "cert_der_b64": "MIIBrDCCAVKgAwIBAgIQERITFBUWFxgZGhscHR4fIDAKBggqhkjOPQQDAjAVMRMwEQYDVQQDDApzaWRlY2FyY2h5MCAXDTI1MDEwMTAwMDAwMFoYDzk5OTkxMjMxMjM1OTU5WjAVMRMwEQYDVQQDDApzaWRlY2FyY2h5MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcMDs9MmWl+YFVOX4S2XwnGzCthvRfe8MHVwtFVZJEqYi6mJyCDL/6k6kGAaisdf2jhIrkWu4RmBnLguGqTaWwaOBgTB/MAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjBABgNVHREEOTA3gjUyMmU4M2E2Ni0zNTRkLTQ3ZWMtYjU1Ny1mM2U5MTNkOWVjYmIuc2lkZWNhcmNoeS5sb2NhbDAKBggqhkjOPQQDAgNIADBFAiEAx1uyxQC6/a4dfQAIi4C8BvOTBKXODx0ZAE12wBAOLYsCIHaa93TADzahOU8nPQImgFCK6nqt97qVAw/6ggk1yL5U",
+      "cert_pem": "-----BEGIN CERTIFICATE-----\nMIIBrDCCAVKgAwIBAgIQERITFBUWFxgZGhscHR4fIDAKBggqhkjOPQQDAjAVMRMw\nEQYDVQQDDApzaWRlY2FyY2h5MCAXDTI1MDEwMTAwMDAwMFoYDzk5OTkxMjMxMjM1\nOTU5WjAVMRMwEQYDVQQDDApzaWRlY2FyY2h5MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEcMDs9MmWl+YFVOX4S2XwnGzCthvRfe8MHVwtFVZJEqYi6mJyCDL/6k6k\nGAaisdf2jhIrkWu4RmBnLguGqTaWwaOBgTB/MAwGA1UdEwEB/wQCMAAwDgYDVR0P\nAQH/BAQDAgeAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjBABgNVHREE\nOTA3gjUyMmU4M2E2Ni0zNTRkLTQ3ZWMtYjU1Ny1mM2U5MTNkOWVjYmIuc2lkZWNh\ncmNoeS5sb2NhbDAKBggqhkjOPQQDAgNIADBFAiEAx1uyxQC6/a4dfQAIi4C8BvOT\nBKXODx0ZAE12wBAOLYsCIHaa93TADzahOU8nPQImgFCK6nqt97qVAw/6ggk1yL5U\n-----END CERTIFICATE-----\n",
+      "private_key_pkcs8_der_b64": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgIjNEVWZ3iJkAqrvM3e7/ESIzRFVmd4iZAKq7zN3u/xGhRANCAARwwOz0yZaX5gVU5fhLZfCcbMK2G9F97wwdXC0VVkkSpiLqYnIIMv/qTqQYBqKx1/aOEiuRa7hGYGcuC4apNpbB",
+      "private_key_pkcs8_pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgIjNEVWZ3iJkAqrvM\n3e7/ESIzRFVmd4iZAKq7zN3u/xGhRANCAARwwOz0yZaX5gVU5fhLZfCcbMK2G9F9\n7wwdXC0VVkkSpiLqYnIIMv/qTqQYBqKx1/aOEiuRa7hGYGcuC4apNpbB\n-----END PRIVATE KEY-----\n"
+    },
+    "rogue": {
+      "label": "test-rogue-wrong-key",
+      "test_only_warning": "DETERMINISTIC TEST VECTOR KEY \u2014 NEVER USE IN PRODUCTION",
+      "serial_hex": "2122232425262728292a2b2c2d2e2f30",
+      "raw_public_key_sec1_hex": "04899f5242963eda7293e0bf97ec8e783fb2560938c84cd5af78fc0fb61b5abc7c3bd8fa63200889063718abd92a5d9ea221f5d93940affb3a9339232b20f57dd7",
+      "spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d03010703420004899f5242963eda7293e0bf97ec8e783fb2560938c84cd5af78fc0fb61b5abc7c3bd8fa63200889063718abd92a5d9ea221f5d93940affb3a9339232b20f57dd7",
+      "spki_sha256_hex": "af13f16f90b585ca9be714098aaf453cbdbd6548725f4ac0e8d70bf1e2b0eff8",
+      "spki_sha256_b64url": "rxPxb5C1hcqb5xQJiq9FPL29ZUhyX0rA6NcL8eKw7_g",
+      "spki_short_fp": "AF13-F16F",
+      "derived_id": "a5b409a4-e33c-4f67-84a8-c953fbd7c9e7",
+      "san_dns": "a5b409a4-e33c-4f67-84a8-c953fbd7c9e7.sidecarchy.local",
+      "cert_der_b64": "MIIBrDCCAVKgAwIBAgIQISIjJCUmJygpKissLS4vMDAKBggqhkjOPQQDAjAVMRMwEQYDVQQDDApzaWRlY2FyY2h5MCAXDTI1MDEwMTAwMDAwMFoYDzk5OTkxMjMxMjM1OTU5WjAVMRMwEQYDVQQDDApzaWRlY2FyY2h5MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiZ9SQpY+2nKT4L+X7I54P7JWCTjITNWvePwPthtavHw72PpjIAiJBjcYq9kqXZ6iIfXZOUCv+zqTOSMrIPV916OBgTB/MAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjBABgNVHREEOTA3gjVhNWI0MDlhNC1lMzNjLTRmNjctODRhOC1jOTUzZmJkN2M5ZTcuc2lkZWNhcmNoeS5sb2NhbDAKBggqhkjOPQQDAgNIADBFAiBEOUM77EFuPCrUk7WP0XL/Oo3dnyOuLiw0OZoNYUhpfgIhAPvOr+3BlhMQlslwS+F2GDmHY3N6+XqRA6LaYjQNsgCZ",
+      "cert_pem": "-----BEGIN CERTIFICATE-----\nMIIBrDCCAVKgAwIBAgIQISIjJCUmJygpKissLS4vMDAKBggqhkjOPQQDAjAVMRMw\nEQYDVQQDDApzaWRlY2FyY2h5MCAXDTI1MDEwMTAwMDAwMFoYDzk5OTkxMjMxMjM1\nOTU5WjAVMRMwEQYDVQQDDApzaWRlY2FyY2h5MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEiZ9SQpY+2nKT4L+X7I54P7JWCTjITNWvePwPthtavHw72PpjIAiJBjcY\nq9kqXZ6iIfXZOUCv+zqTOSMrIPV916OBgTB/MAwGA1UdEwEB/wQCMAAwDgYDVR0P\nAQH/BAQDAgeAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjBABgNVHREE\nOTA3gjVhNWI0MDlhNC1lMzNjLTRmNjctODRhOC1jOTUzZmJkN2M5ZTcuc2lkZWNh\ncmNoeS5sb2NhbDAKBggqhkjOPQQDAgNIADBFAiBEOUM77EFuPCrUk7WP0XL/Oo3d\nnyOuLiw0OZoNYUhpfgIhAPvOr+3BlhMQlslwS+F2GDmHY3N6+XqRA6LaYjQNsgCZ\n-----END CERTIFICATE-----\n",
+      "private_key_pkcs8_der_b64": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgM0RVZneImQCqu8zd7v8RIjNEVWZ3iJkAqrvM3e7/ESKhRANCAASJn1JClj7acpPgv5fsjng/slYJOMhM1a94/A+2G1q8fDvY+mMgCIkGNxir2SpdnqIh9dk5QK/7OpM5Iysg9X3X",
+      "private_key_pkcs8_pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgM0RVZneImQCqu8zd\n7v8RIjNEVWZ3iJkAqrvM3e7/ESKhRANCAASJn1JClj7acpPgv5fsjng/slYJOMhM\n1a94/A+2G1q8fDvY+mMgCIkGNxir2SpdnqIh9dk5QK/7OpM5Iysg9X3X\n-----END PRIVATE KEY-----\n"
+    }
+  },
+  "pairing_tags": [
+    {
+      "tok_bytes_hex": "000102030405060708090a0b0c0d0e0f",
+      "tok_b64url": "AAECAwQFBgcICQoLDA0ODw",
+      "pair_tag_hex": "7023cbe620a108c1",
+      "qr_uri": "sidecarchy://pair?v=1&sid=71beafee-a3c6-4603-9e88-d9cb23a8e969&sfp=xqRfj6KFR_jWV771835IYLqcI7eJFiraxeqGyxH7WG0&tok=AAECAwQFBgcICQoLDA0ODw"
+    },
+    {
+      "tok_bytes_hex": "ffeeddccbbaa99887766554433221100",
+      "tok_b64url": "_-7dzLuqmYh3ZlVEMyIRAA",
+      "pair_tag_hex": "81d079208d6ac824",
+      "qr_uri": "sidecarchy://pair?v=1&sid=71beafee-a3c6-4603-9e88-d9cb23a8e969&sfp=xqRfj6KFR_jWV771835IYLqcI7eJFiraxeqGyxH7WG0&tok=_-7dzLuqmYh3ZlVEMyIRAA"
+    },
+    {
+      "tok_bytes_hex": "4a7f91c2b80e35d6a0147bc95e23f810",
+      "tok_b64url": "Sn-RwrgONdagFHvJXiP4EA",
+      "pair_tag_hex": "e282c5e4de2fb6a4",
+      "qr_uri": "sidecarchy://pair?v=1&sid=71beafee-a3c6-4603-9e88-d9cb23a8e969&sfp=xqRfj6KFR_jWV771835IYLqcI7eJFiraxeqGyxH7WG0&tok=Sn-RwrgONdagFHvJXiP4EA"
+    }
+  ],
+  "wire_pv3": {
+    "welcome": {
+      "payload_utf8": "{\"type\":\"welcome\",\"pv\":3,\"min\":1}",
+      "framed_hex": "000000217b2274797065223a2277656c636f6d65222c227076223a332c226d696e223a317d",
+      "expected_channel": "control"
+    },
+    "hello": {
+      "payload_utf8": "{\"type\":\"hello\",\"pixelsWide\":2732,\"pixelsHigh\":2048,\"scale\":2.0,\"device\":\"iPad\",\"id\":\"22e83a66-354d-47ec-b557-f3e913d9ecbb\",\"pv\":3}",
+      "framed_hex": "000000837b2274797065223a2268656c6c6f222c22706978656c7357696465223a323733322c22706978656c7348696768223a323034382c227363616c65223a322e302c22646576696365223a2269506164222c226964223a2232326538336136362d333534642d343765632d623535372d663365393133643965636262222c227076223a337d",
+      "expected_channel": "control"
+    },
+    "video_keyframe": {
+      "telemetry_utf8": "{\"cap\":1000.5,\"snd\":1002.25}",
+      "annexb_hex": "000000016742c01f0000000168ce3c800000000165888400",
+      "payload_hex": "7b22636170223a313030302e352c22736e64223a313030322e32357d000000016742c01f0000000168ce3c800000000165888400",
+      "framed_hex": "000000347b22636170223a313030302e352c22736e64223a313030322e32357d000000016742c01f0000000168ce3c800000000165888400",
+      "expected_channel": "video",
+      "expected_nal_types": [
+        7,
+        8,
+        5
+      ]
+    },
+    "demux_edge_cases": [
+      {
+        "name": "brace_with_nul_is_video",
+        "payload_hex": "7b2278223a007d",
+        "expected_channel": "video"
+      },
+      {
+        "name": "json_at_32768_is_video",
+        "payload_len": 32768,
+        "first_byte_hex": "7b",
+        "contains_nul": false,
+        "expected_channel": "video"
+      }
+    ]
+  }
+}
