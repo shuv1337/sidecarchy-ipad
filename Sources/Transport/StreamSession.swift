@@ -57,8 +57,10 @@ typealias SessionAdmissionHandler = (StreamSession) -> SessionAdmission
 /// tracked. At or above the cap, input motion (`touch` moved, `pencil` move/hover, `scroll`) is
 /// coalesced so at most one latest update per motion kind waits between contact transitions;
 /// contact transitions (`began`/`ended`/`cancelled`, pencil `down`/`up`, `proximity`) are always
-/// queued in order, and control messages (`hello`, `ping`, `kf`, `stats`, `sleeping`, `closing`,
-/// `busy`) are never queued or dropped.
+/// queued in order. A frame is sent only if it keeps unprocessed bytes within the cap (a lone
+/// frame always goes on an idle connection). Control messages are never dropped or held by
+/// backpressure, but wait behind already-queued input so wire order matches call order. A final
+/// `sleeping`/`closing` first flushes queued contact transitions (dropping stale motion).
 final class StreamSession: @unchecked Sendable {
     let peer: String
     let info: SessionPeer
@@ -167,14 +169,19 @@ final class StreamSession: @unchecked Sendable {
     /// for backpressure; ignored once the session is closing or closed.
     func send(_ payload: Data) {
         guard !closing, !closed else { return }
-        transmit(payload, isInput: false, then: nil)
+        if pendingInput.isEmpty {
+            transmit(payload, isInput: false, then: nil)
+        } else {
+            pendingInput.append(PendingInput(item: .control(payload), motion: nil))
+        }
     }
 
     /// Sends one input event, subject to the `welcome` gate and outbound backpressure.
     func sendInput(_ event: InputEvent) {
         guard welcomed, !closing, !closed else { return }
-        if pendingInput.isEmpty, !isBackpressured {
-            transmit(event.jsonData(), isInput: true, then: nil)
+        let payload = event.jsonData()
+        if pendingInput.isEmpty, canTransmitInput(payloadBytes: payload.count) {
+            transmit(payload, isInput: true, then: nil)
         } else {
             enqueue(event)
         }
@@ -187,6 +194,13 @@ final class StreamSession: @unchecked Sendable {
         outstandingBytes >= maxOutstandingBytes || outstandingInputMessages >= maxOutstandingInputMessages
     }
 
+    /// True if one more input frame of `payloadBytes` fits: `outstanding + frame <= cap`, or the
+    /// connection is idle (so an oversized frame can never deadlock the queue).
+    func canTransmitInput(payloadBytes: Int) -> Bool {
+        guard outstandingInputMessages < maxOutstandingInputMessages else { return false }
+        return outstandingBytes == 0 || outstandingBytes + Framing.headerLength + payloadBytes <= maxOutstandingBytes
+    }
+
     /// Sends a final payload (e.g. `busy`, `closing`, `sleeping`), then closes once it is flushed.
     /// From this call on nothing else is sent. If the flush stalls for `closeFlushDeadline`, the
     /// connection is force-cancelled so `sessionDidClose` (and any flush callback) always fires.
@@ -196,7 +210,11 @@ final class StreamSession: @unchecked Sendable {
         cancelWelcomeTimer()
         pingTimer?.cancel()
         pingTimer = nil
+        // Queued contact transitions (releases above all) and control still go out, in order,
+        // ahead of the final frame so the host never sees a stuck press; stale motion is dropped.
+        let ordered = pendingInput.filter { $0.motion == nil }
         pendingInput.removeAll()
+        for entry in ordered { transmit(entry.item.payload, isInput: entry.item.isInput, then: nil) }
         transmit(payload, isInput: false) { [weak self] in
             self?.close(reason)
         }
@@ -289,8 +307,22 @@ final class StreamSession: @unchecked Sendable {
         case touch, pencilMove, pencilHover, scroll
     }
 
+    private enum PendingItem {
+        case input(InputEvent)
+        case control(Data)
+
+        var payload: Data {
+            switch self {
+            case .input(let event): return event.jsonData()
+            case .control(let data): return data
+            }
+        }
+
+        var isInput: Bool { if case .input = self { true } else { false } }
+    }
+
     private struct PendingInput {
-        var event: InputEvent
+        var item: PendingItem
         var motion: MotionKind?
     }
 
@@ -311,26 +343,28 @@ final class StreamSession: @unchecked Sendable {
             var i = pendingInput.count - 1
             while i >= 0, let queuedKind = pendingInput[i].motion {
                 if queuedKind == kind {
-                    if case .scroll(let dx0, let dy0) = pendingInput[i].event, case .scroll(let dx1, let dy1) = event {
-                        pendingInput[i].event = .scroll(dx: dx0 + dx1, dy: dy0 + dy1)
+                    if case .input(.scroll(let dx0, let dy0)) = pendingInput[i].item, case .scroll(let dx1, let dy1) = event {
+                        pendingInput[i].item = .input(.scroll(dx: dx0 + dx1, dy: dy0 + dy1))
                     } else {
-                        pendingInput[i].event = event
+                        pendingInput[i].item = .input(event)
                     }
                     coalescedInputCount += 1
                     return
                 }
                 i -= 1
             }
-            pendingInput.append(PendingInput(event: event, motion: kind))
+            pendingInput.append(PendingInput(item: .input(event), motion: kind))
         } else {
-            pendingInput.append(PendingInput(event: event, motion: nil))
+            pendingInput.append(PendingInput(item: .input(event), motion: nil))
         }
     }
 
     private func drainPendingInput() {
-        while !pendingInput.isEmpty, !isBackpressured, !closing, !closed {
-            let next = pendingInput.removeFirst()
-            transmit(next.event.jsonData(), isInput: true, then: nil)
+        while let head = pendingInput.first, !closing, !closed {
+            let payload = head.item.payload
+            if head.item.isInput, !canTransmitInput(payloadBytes: payload.count) { return }
+            pendingInput.removeFirst()
+            transmit(payload, isInput: head.item.isInput, then: nil)
         }
     }
 
@@ -365,17 +399,11 @@ final class StreamSession: @unchecked Sendable {
     }
 
     /// Why a `welcome` is unacceptable, or nil if it is compatible (WIRE-PROTOCOL.md §4.2):
-    /// `pv` and `min` (defaulting to `pv`) must be integers with `min <= 3 <= pv`, and `codec`,
-    /// when present, must be one we advertised.
+    /// `pv` and `min` are both required integers with `min <= 3 <= pv`, and `codec`, when
+    /// present, must be one we advertised.
     static func welcomeProblem(_ msg: ControlMessage, supportedCodecs: [String] = ["h264"]) -> String? {
         guard let pv = msg.strictUInt32("pv") else { return "pv missing or not an integer" }
-        let min: Int
-        if msg.fields["min"] != nil {
-            guard let m = msg.strictUInt32("min") else { return "min is not an integer" }
-            min = m
-        } else {
-            min = pv
-        }
+        guard let min = msg.strictUInt32("min") else { return "min missing or not an integer" }
         guard min <= pv else { return "min \(min) > pv \(pv)" }
         guard min <= Wire.protocolVersion, Wire.protocolVersion <= pv else {
             return "sender supports pv \(min)...\(pv), receiver speaks pv \(Wire.protocolVersion)"

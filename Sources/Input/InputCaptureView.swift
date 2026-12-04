@@ -157,7 +157,7 @@ final class InputCaptureView: UIView, UIGestureRecognizerDelegate {
         for touch in touches {
             if touch.type == .pencil {
                 let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
-                samples += coalesced.map { TouchSample($0, in: self) }
+                samples += Self.stamp(coalesced.map { TouchSample($0, in: self) }, parent: touch)
             } else {
                 samples.append(TouchSample(touch, in: self))
             }
@@ -171,6 +171,16 @@ final class InputCaptureView: UIView, UIGestureRecognizerDelegate {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         handleEnded(touches.map { TouchSample($0, in: self) }, cancelled: true, remainingFingers: activeFingerCount(event))
+    }
+
+    /// Coalesced samples are distinct `UITouch` copies (distinct `ObjectIdentifier`s); give each
+    /// one the id of the live touch it was expanded from so the stroke keeps a single identity.
+    static func stamp(_ samples: [TouchSample], parentID: Int) -> [TouchSample] {
+        samples.map { var s = $0; s.id = parentID; return s }
+    }
+
+    private static func stamp(_ samples: [TouchSample], parent touch: UITouch) -> [TouchSample] {
+        stamp(samples, parentID: Int(bitPattern: ObjectIdentifier(touch)))
     }
 
     // MARK: Touch logic (internal for tests)

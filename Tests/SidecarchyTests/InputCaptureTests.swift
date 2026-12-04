@@ -99,6 +99,26 @@ final class InputCaptureTests: XCTestCase {
         XCTAssertTrue(h.touches.isEmpty)
     }
 
+    /// `coalescedTouches(for:)` returns `UITouch` copies with distinct object identities; they
+    /// must carry the live touch's id or every pencil move is dropped as a foreign stroke.
+    func testCoalescedPencilCopiesKeepTheParentTouchID() {
+        let h = Harness()
+        let parentID = 9
+        h.view.handleBegan([pencil(parentID, 100, 50)], activeFingers: 0)
+        let copies = [pencil(1001, 101, 50), pencil(1002, 102, 50), pencil(1003, 103, 50)]
+        XCTAssertEqual(Set(copies.map(\.id)).count, 3, "copies have distinct identities")
+
+        h.view.handleMoved(copies)
+        XCTAssertEqual(h.pencilPhases, [.down], "unstamped copies never match the stroke")
+
+        let stamped = InputCaptureView.stamp(copies, parentID: parentID)
+        XCTAssertEqual(stamped.map(\.id), [parentID, parentID, parentID])
+        XCTAssertEqual(stamped.map(\.location.x), [101, 102, 103])
+        h.view.handleMoved(stamped)
+        h.view.handleEnded([pencil(parentID, 103, 50)], cancelled: false, remainingFingers: 0)
+        XCTAssertEqual(h.pencilPhases, [.down, .move, .move, .move, .up])
+    }
+
     func testTwoFingerScrollNeverClicks() {
         let h = Harness()
         h.view.handleBegan([finger(1, 50, 50)], activeFingers: 1)

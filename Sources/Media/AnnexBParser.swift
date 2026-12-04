@@ -93,12 +93,15 @@ enum AnnexBParser {
         payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             var i = 0
+            // Before the first start code, the prefix ends at the last non-zero byte (trailing
+            // zeros are start-code padding), so it only exceeds the bound once a non-zero byte
+            // appears at an index >= maxTelemetryPrefixBytes. Every such byte is seen below.
             while i + 3 <= count {
-                if starts.isEmpty, i > maxTelemetryPrefixBytes + 3 {
-                    failure = .telemetryPrefixTooLarge(i)
-                    return
-                }
                 if p[i + 2] > 1 {
+                    if starts.isEmpty, i + 2 >= maxTelemetryPrefixBytes {
+                        failure = .telemetryPrefixTooLarge(i + 3)
+                        return
+                    }
                     i += 3
                     continue
                 }
@@ -118,6 +121,10 @@ enum AnnexBParser {
                     starts.append((codeStart, i + 3))
                     i += 3
                     continue
+                }
+                if starts.isEmpty, p[i] != 0, i >= maxTelemetryPrefixBytes {
+                    failure = .telemetryPrefixTooLarge(i + 1)
+                    return
                 }
                 i += 1
             }

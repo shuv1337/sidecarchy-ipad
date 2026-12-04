@@ -2,6 +2,8 @@ import Foundation
 
 /// `[u32 BE payload_len][payload]` framing (WIRE-PROTOCOL.md §1).
 enum Framing {
+    /// Big-endian `UInt32` length before every payload.
+    static let headerLength = 4
     /// Receiver → Sender streaming bound: `(1 << 20) - 1`.
     static let receiverToSenderMax = (1 << 20) - 1
     /// Sender → Receiver streaming bound: 16 MiB.

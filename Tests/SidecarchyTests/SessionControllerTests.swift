@@ -503,6 +503,8 @@ final class SessionControllerTests: XCTestCase {
             #"{"type":"welcome","pv":3,"min":1,"codec":"hevc"}"#,
             #"{"type":"welcome","pv":"3","min":1}"#,
             #"{"type":"welcome","pv":3.5,"min":1}"#,
+            #"{"type":"welcome","pv":2.99999999999999999,"min":1}"#,
+            #"{"type":"welcome","pv":3,"codec":"h264"}"#,
             #"{"type":"welcome","pv":true}"#,
             #"{"type":"welcome"}"#,
         ]
@@ -524,7 +526,12 @@ final class SessionControllerTests: XCTestCase {
             StreamSession.welcomeProblem(ControlMessage(payload: Data(json.utf8))!)
         }
         XCTAssertNil(problem(#"{"type":"welcome","pv":3,"min":1,"codec":"h264"}"#))
-        XCTAssertNil(problem(#"{"type":"welcome","pv":3}"#), "min defaults to pv")
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":3}"#), "min is required")
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":2.99999999999999999,"min":1}"#), "must not round to 3")
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":3,"min":0.99999999999999999}"#))
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":3.0,"min":1}"#), "integer literals only")
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":3,"min":true}"#))
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":4294967296,"min":1}"#))
         XCTAssertNil(problem(#"{"type":"welcome","pv":4,"min":2}"#), "newer sender that still supports pv 3")
         XCTAssertNotNil(problem(#"{"type":"welcome","pv":4}"#), "pv 4 only")
         XCTAssertNotNil(problem(#"{"type":"welcome","pv":3,"min":4}"#), "min > pv")
@@ -584,12 +591,15 @@ final class SessionControllerTests: XCTestCase {
         let (pending, coalesced) = c.withActiveSession { ($0?.pendingInputCount, $0?.coalescedInputCount) }
         XCTAssertEqual(pending, 6, "moved, ended, scroll, pencil down, pencil move, pencil up")
         XCTAssertEqual(coalesced, 19 + 4 + 2)
-        // Control messages bypass the input queue.
+        // Control is never dropped, but waits behind already-queued input (wire order = call order).
         c.withActiveSession { $0?.send(ControlMessage.simple("kf")) }
-        XCTAssertNotNil(client.waitForFrame("kf"))
+        _ = waitUntil(timeout: 0.2) { false }
+        XCTAssertTrue(client.frames(ofType: "kf").isEmpty, "kf must not overtake queued input")
 
         c.withActiveSession { $0?.releaseHeldSendCompletions() }
-        XCTAssertNotNil(client.waitForFrame("pencil", atLeast: 3))
+        XCTAssertNotNil(client.waitForFrame("kf"))
+        let order = client.frames.compactMap { controlType($0) }.filter { $0 != "ping" }
+        XCTAssertEqual(order.firstIndex(of: "kf"), order.lastIndex(of: "pencil").map { $0 + 1 }, "\(order)")
         let touches = client.frames(ofType: "touch")
         XCTAssertEqual(touches.compactMap { $0.string("phase") }, ["began", "moved", "moved", "moved", "moved", "ended"])
         XCTAssertEqual(touches[4].double("x") ?? 0, 0.40, accuracy: 1e-9, "only the latest motion survives")
@@ -605,6 +615,63 @@ final class SessionControllerTests: XCTestCase {
         c.disconnect()
         XCTAssertNotNil(client.waitForFrame("closing"))
         wait(for: [client.terminal], timeout: 5)
+    }
+
+    func testQueuedReleaseIsSentBeforeTerminalFrame() throws {
+        let c = makeController { $0.maxOutstandingInputMessages = 1 }
+        let port = try startUSB(c)
+        let client = try welcomedUSBClient(c, port: port)
+        c.withActiveSession { $0?.holdSendCompletions = true }
+        c.send(.touch(phase: .began, x: 0.1, y: 0.5, t: nil))
+        for x in [0.2, 0.3] { c.send(.touch(phase: .moved, x: x, y: 0.5, t: nil)) }
+        c.send(.touch(phase: .ended, x: 0.3, y: 0.5, t: nil))
+        XCTAssertEqual(c.withActiveSession { $0?.pendingInputCount }, 2, "moved + ended queued")
+
+        c.disconnect()
+        c.withActiveSession { $0?.releaseHeldSendCompletions() }
+        wait(for: [client.terminal], timeout: 5)
+        let order = client.frames.compactMap { controlType($0) }.filter { $0 != "ping" }
+        XCTAssertEqual(order.suffix(3), ["touch", "touch", "closing"], "\(order)")
+        XCTAssertEqual(client.frames(ofType: "touch").compactMap { $0.string("phase") }, ["began", "ended"], "stale motion dropped")
+    }
+
+    func testByteCapCountsTheNextFrame() throws {
+        let c = makeController { $0.maxOutstandingInputMessages = 1000 }
+        let port = try startUSB(c)
+        let client = try welcomedUSBClient(c, port: port)
+        let began = InputEvent.touch(phase: .began, x: 0.5, y: 0.5, t: nil)
+        let ended = InputEvent.touch(phase: .ended, x: 0.5, y: 0.5, t: nil)
+        let frame = Framing.headerLength + began.jsonData().count
+        XCTAssertEqual(frame, Framing.headerLength + ended.jsonData().count)
+        let (sent, pending, outstanding, cap) = c.withActiveSession { s -> (Int, Int, Int, Int) in
+            guard let s else { return (0, 0, 0, 0) }
+            s.holdSendCompletions = true
+            let base = s.outstandingBytes
+            // Room for 2.5 frames: a third would cross the cap even though outstanding < cap.
+            s.maxOutstandingBytes = base + 2 * frame + frame / 2
+            for e in [began, ended, began, ended] { s.sendInput(e) }
+            return ((s.outstandingBytes - base) / frame, s.pendingInputCount, s.outstandingBytes, s.maxOutstandingBytes)
+        }
+        XCTAssertEqual(sent, 2)
+        XCTAssertEqual(pending, 2)
+        XCTAssertLessThan(outstanding, cap, "the old `outstanding >= cap` check would have sent a third")
+        XCTAssertGreaterThan(outstanding + frame, cap)
+
+        // An idle connection always admits one frame, however small the cap.
+        c.withActiveSession { $0?.releaseHeldSendCompletions() }
+        XCTAssertNotNil(client.waitForFrame("touch", atLeast: 4))
+        XCTAssertTrue(waitUntil { c.withActiveSession { $0?.outstandingBytes } == 0 })
+        let idle = c.withActiveSession { s -> (Int, Int)? in
+            guard let s else { return nil }
+            s.holdSendCompletions = true
+            s.maxOutstandingBytes = 1
+            s.sendInput(began)
+            s.sendInput(ended)
+            return (s.pendingInputCount, s.outstandingBytes)
+        }
+        XCTAssertEqual(idle?.0, 1, "second frame waits")
+        XCTAssertEqual(idle?.1, frame, "first frame went out despite exceeding the cap")
+        c.withActiveSession { $0?.releaseHeldSendCompletions() }
     }
 
     // MARK: Listener handles

@@ -152,6 +152,22 @@ final class AnnexBParserTests: XCTestCase {
         XCTAssertEqual(au.sampleNALUs.map(\.bytes), [Data(pSlice)])
     }
 
+    func testPrefixLimitExcludesStartCodeZeroPadding() throws {
+        let padded: [UInt8] = [0, 0, 0, 0, 0, 0, 1]
+        let maxPrefix = Data(repeating: 0x61, count: AnnexBParser.maxTelemetryPrefixBytes)
+        let au = try AnnexBParser.accessUnit(maxPrefix + Data(padded + pSlice))
+        XCTAssertEqual(au.telemetryPrefix, maxPrefix, "zero padding is not part of the prefix")
+        XCTAssertEqual(au.sampleNALUs.map(\.bytes), [Data(pSlice)])
+
+        let oversized = Data(repeating: 0x61, count: AnnexBParser.maxTelemetryPrefixBytes + 1)
+        XCTAssertThrowsError(try AnnexBParser.split(oversized + Data(padded + pSlice))) { error in
+            guard case .telemetryPrefixTooLarge = error as? AnnexBParser.ParseError else { return XCTFail("\(error)") }
+        }
+        // A long zero run after an in-bound prefix is padding, not prefix.
+        let longPad = maxPrefix + Data(repeating: 0, count: 4096) + Data([1] + pSlice)
+        XCTAssertEqual(try AnnexBParser.split(longPad).prefix?.count, AnnexBParser.maxTelemetryPrefixBytes)
+    }
+
     func testFiveOrMoreZeroBytesBeforeStartCodeAreNotLeaked() throws {
         let prefix = Array(#"{"cap":1,"snd":2}"#.utf8)
         let zeros5: [UInt8] = [0, 0, 0, 0, 0, 1]

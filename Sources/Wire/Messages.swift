@@ -92,13 +92,16 @@ struct ControlMessage: @unchecked Sendable {
     func double(_ key: String) -> Double? { (fields[key] as? NSNumber)?.doubleValue }
     func string(_ key: String) -> String? { fields[key] as? String }
 
-    /// A JSON integer in `0...UInt32.max`. Rejects booleans, fractional numbers, and non-numbers
-    /// (`int(_:)` would silently truncate `3.5` to `3` or read `true` as `1`).
+    /// A JSON integer literal in `0...UInt32.max`. Rejects booleans, any non-integer literal
+    /// (`3.5`, `3.0`, `1e2`, and `2.99999999999999999`, which would round to `3` as a `Double`),
+    /// and non-numbers. Integrality is decided from the parsed number type, never via `Double`.
     func strictUInt32(_ key: String) -> Int? {
-        guard let n = fields[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
-        let d = n.doubleValue
-        guard d.isFinite, d == d.rounded(.towardZero), d >= 0, d <= Double(UInt32.max) else { return nil }
-        return Int(d)
+        guard let n = fields[key] as? NSNumber, !(n is NSDecimalNumber),
+              CFGetTypeID(n) == CFNumberGetTypeID(), !CFNumberIsFloatType(n)
+        else { return nil }
+        let v = n.int64Value
+        guard v >= 0, v <= Int64(UInt32.max) else { return nil }
+        return Int(v)
     }
 
     static func ping(t: Double) -> Data {
