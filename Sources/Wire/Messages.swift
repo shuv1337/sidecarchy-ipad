@@ -23,6 +23,7 @@ struct HelloMessage: Equatable, Sendable {
     var pv: UInt32? = UInt32(Wire.protocolVersion)
     var app: String? = Wire.appName
     var codecs: [String]? = ["h264"]
+    var maxFps: UInt32?
 
     /// The mandatory Wi-Fi TLS form (WIRE-PROTOCOL.md §4.1): `id` is the pinned receiver ID and
     /// `pv` is exactly `3`, regardless of what the caller supplied.
@@ -45,6 +46,7 @@ struct HelloMessage: Equatable, Sendable {
         if let pv { fields.append(#""pv":\#(pv)"#) }
         if let app { fields.append(#""app":\#(JSONText.string(app))"#) }
         if let codecs { fields.append(#""codecs":[\#(codecs.map(JSONText.string).joined(separator: ","))]"#) }
+        if let maxFps { fields.append(#""maxFps":\#(maxFps)"#) }
         return Data("{\(fields.joined(separator: ","))}".utf8)
     }
 }

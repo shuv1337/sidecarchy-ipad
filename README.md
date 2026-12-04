@@ -18,9 +18,11 @@ Sidecarchy for iPad turns an iPad into a low-latency extended external monitor o
 
 ## Status
 
-**Phase 0 (Crypto & Interop Spike):** Verifying real-iPad Secure Enclave / Keychain `SecIdentity` DER X.509 v3 generation, live TLS 1.3 mTLS handshake and negative rejection tests against `opendisplay-hypr`, and loopback-only USB-C bind isolation before Phase 1 video/UI implementation.
+**Phase 0 (Crypto & Interop Spike):** Keychain / Secure Enclave `SecIdentity` with a DER X.509 v3 certificate, TLS 1.3 mTLS listener with SPKI pinning, and the loopback-only USB-C listener.
 
-## Building (Phase 0)
+**Phase 1 Slice A (Video, Input & Session):** Live H.264 streaming over Wi-Fi (mTLS) and USB-C: VideoToolbox decode, zero-copy Metal display, touch / two-finger scroll / Apple Pencil input, one active host at a time, rotation and Stage Manager resizes, and background handling. Pairing is still manual (paste the Linux sender fingerprint on the idle screen); QR pairing follows in a later slice.
+
+## Building
 
 Requirements: Xcode 16+ (Swift 6), [XcodeGen](https://github.com/yonaskolb/XcodeGen), iPadOS 17.0+.
 
@@ -33,13 +35,21 @@ xcodebuild test -project Sidecarchy.xcodeproj -scheme Sidecarchy \
 `Sidecarchy.xcodeproj` is generated from `project.yml` and is not checked in. Pass your own
 `DEVELOPMENT_TEAM` when building for a physical device.
 
-### Phase 0 layout
+### Layout
 
 - `Sources/Crypto/` — pure-Swift ASN.1 DER encoder/parser, self-signed X.509 v3 builder (§5.2), DER SPKI extraction, `spki_sha256` / `derive_id` / pairing tag, and the Keychain `IdentityStore` (Secure Enclave first, software Keychain fallback with a recorded reason).
-- `Sources/Wire/` — pv-3 framing, reassembly, demux, Annex B inspection, and the `hello` encoder.
-- `Sources/Transport/` — TLS 1.3 mTLS listener on `:9443` (`sidecarchy-od/3`, SPKI pin in the verify block, post-handshake ALPN enforcement) and the loopback-only `127.0.0.1:9000` USB listener.
-- `Sources/App/` — Phase 0 diagnostic screen (identity, addresses, sender pin, listener toggle, probe command, handshake log).
-- `Tests/SidecarchyTests/` — vector conformance, certificate, Keychain identity, and live loopback mTLS / USB bind tests.
+- `Sources/Wire/` — pv-3 framing, reassembly, demux, and the `hello` encoder.
+- `Sources/Transport/` — TLS 1.3 mTLS listener on `:9443` (`sidecarchy-od/3`, SPKI pin in the verify block, post-handshake ALPN enforcement), the loopback-only `127.0.0.1:9000` USB listener, and the pv-3 `StreamSession`.
+- `Sources/Media/` — Annex B parser (telemetry prefix, 3/4-byte start codes, AUD/filler stripping, AVCC packing), VideoToolbox H.264 decoder, 1-slot decoded-frame mailbox, colorimetry (BT.601 limited by default, BT.709 / full range from tags), and the `CAMetalLayer` display with its YCbCr shader.
+- `Sources/Input/` — coordinate mapping (aspect-fit, normalized coordinates, scroll scaling) and the touch / scroll / Apple Pencil capture view.
+- `Sources/Session/` — `DisplaySessionController`: both listeners, the one active session (busy / same-host replace), debounced re-`hello`, 1 Hz `stats`, keyframe requests, and scene lifecycle.
+- `Sources/App/` — UIKit scene lifecycle, full-screen stream with the corner status pill (tap, ⌘⌥D, or a four-finger tap), and the diagnostic idle screen.
+- `Tests/SidecarchyTests/` — vector conformance, certificates, Keychain identity, live loopback mTLS / USB tests, Annex B, decoder (real VideoToolbox-encoded H.264), GPU color conversion, input mapping, and end-to-end session tests.
+
+### Lifecycle notes
+
+- `sleeping` is sent only from `sceneDidEnterBackground` (inside a short background task). Control Center, Notification Center, and Stage Manager focus changes (`sceneWillResignActive`) leave the stream running.
+- On `sceneDidBecomeActive`, failed or cancelled listeners are recreated and, after a real background, the decoder is reset and a keyframe requested.
 
 ## License
 
