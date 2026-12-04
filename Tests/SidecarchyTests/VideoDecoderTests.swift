@@ -65,7 +65,7 @@ final class VideoDecoderTests: XCTestCase {
 
     func testIDRWithoutParameterSetsRequestsKeyframe() throws {
         let stream = try H264TestStream.make(width: 160, height: 96, frameCount: 1)
-        let bareIDR = AnnexBParser.accessUnit(stream.payload(0))
+        let bareIDR = try AnnexBParser.accessUnit(stream.payload(0))
         let withoutParams = H264AccessUnit(telemetryPrefix: nil, sps: nil, pps: nil, sampleNALUs: bareIDR.sampleNALUs, allTypes: [5])
         let (decoder, kf) = makeDecoder()
         XCTAssertEqual(decoder.decode(withoutParams), .missingParameterSets)
@@ -157,8 +157,95 @@ final class VideoDecoderTests: XCTestCase {
 
     func testOutputAttributesRequestMetalCompatibleNV12() {
         let attrs = VideoDecoder.outputAttributes
-        XCTAssertEqual(attrs[kCVPixelBufferPixelFormatTypeKey] as? OSType, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        let formats = (attrs[kCVPixelBufferPixelFormatTypeKey] as? [NSNumber])?.map(\.uint32Value)
+        XCTAssertEqual(formats, [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange],
+                       "both limited (420v) and full (420f) range NV12 must be acceptable")
         XCTAssertEqual(attrs[kCVPixelBufferMetalCompatibilityKey] as? Bool, true)
         XCTAssertNotNil(attrs[kCVPixelBufferIOSurfacePropertiesKey])
+    }
+
+    // MARK: Generation checks, callback errors, staging, full range
+
+    func testOutputFromSupersededGenerationIsNeverDeposited() throws {
+        let (decoder, _) = makeDecoder()
+        let gen = decoder.currentGeneration
+        decoder.reset()
+        XCTAssertNotEqual(decoder.currentGeneration, gen)
+        let pb = try H264TestStream.makeNV12(width: 64, height: 64)
+        decoder.handleOutput(status: noErr, imageBuffer: pb, telemetry: nil, generation: gen)
+        XCTAssertTrue(decoder.mailbox.isEmpty, "a frame decoded before reset() must not reach the display")
+        XCTAssertEqual(decoder.stats.decoded, 0)
+        // The current generation still deposits.
+        decoder.handleOutput(status: noErr, imageBuffer: pb, telemetry: nil, generation: decoder.currentGeneration)
+        XCTAssertFalse(decoder.mailbox.isEmpty)
+        XCTAssertEqual(decoder.stats.decoded, 1)
+    }
+
+    func testDecodeThenResetLeavesMailboxEmpty() throws {
+        let stream = try H264TestStream.make(width: 160, height: 96, frameCount: 1)
+        let (decoder, _) = makeDecoder()
+        XCTAssertEqual(decoder.decode(stream.payload(0)), .submitted)
+        decoder.reset()
+        _ = waitUntil(timeout: 0.3) { false }
+        XCTAssertTrue(decoder.mailbox.isEmpty)
+    }
+
+    func testCallbackErrorInvalidatesSessionSoRecoveryIDRUsesFreshSession() throws {
+        let stream = try H264TestStream.make(width: 160, height: 96, frameCount: 3)
+        let (decoder, kf) = makeDecoder()
+        XCTAssertEqual(decoder.decode(stream.payload(0)), .submitted)
+        XCTAssertTrue(waitUntil { decoder.stats.decoded == 1 })
+        XCTAssertEqual(decoder.stats.sessionsCreated, 1)
+        let gen = decoder.currentGeneration
+        decoder.handleOutput(status: kVTVideoDecoderBadDataErr, imageBuffer: nil, telemetry: nil, generation: gen)
+        XCTAssertEqual(decoder.stats.decodeErrors, 1)
+        XCTAssertTrue(decoder.isAwaitingKeyframe)
+        XCTAssertEqual(kf.count, 1)
+        XCTAssertNotEqual(decoder.currentGeneration, gen, "the broken session's generation is retired")
+        // A second error from the same (retired) generation is ignored.
+        decoder.handleOutput(status: kVTVideoDecoderBadDataErr, imageBuffer: nil, telemetry: nil, generation: gen)
+        XCTAssertEqual(decoder.stats.decodeErrors, 1)
+        XCTAssertEqual(decoder.decode(stream.payload(1)), .droppedAwaitingKeyframe)
+        XCTAssertEqual(decoder.decode(stream.payload(0)), .submitted)
+        XCTAssertEqual(decoder.stats.sessionsCreated, 2, "recovery IDR must decode on a fresh VTDecompressionSession")
+        XCTAssertTrue(waitUntil { decoder.stats.decoded == 2 })
+    }
+
+    func testSPSAndPPSInSeparateAccessUnitsAreStaged() throws {
+        let stream = try H264TestStream.make(width: 160, height: 96, frameCount: 1)
+        let idr = try AnnexBParser.accessUnit(stream.payload(0))
+        let (decoder, kf) = makeDecoder()
+        XCTAssertEqual(decoder.decode(Data([0, 0, 0, 1]) + stream.sps), .noSlices)
+        XCTAssertNil(decoder.dimensions, "SPS alone cannot build a format description")
+        let ppsAndIDR = H264AccessUnit(telemetryPrefix: nil, sps: nil, pps: stream.pps, sampleNALUs: idr.sampleNALUs, allTypes: [8, 5])
+        XCTAssertEqual(decoder.decode(ppsAndIDR), .submitted, "staged SPS + new PPS must form a format description")
+        XCTAssertEqual(decoder.dimensions?.width, 160)
+        XCTAssertTrue(waitUntil { decoder.stats.decoded == 1 })
+        XCTAssertEqual(kf.count, 0)
+    }
+
+    func testFullRangeVUIDecodesInto420f() throws {
+        let stream = try H264TestStream.make(width: 160, height: 96, frameCount: 2, sourceFormat: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        guard case .success(let fd) = VideoDecoder.makeFormatDescription(sps: stream.sps, pps: stream.pps) else {
+            return XCTFail("format description")
+        }
+        let fullRange = CMFormatDescriptionGetExtension(fd, extensionKey: kCMFormatDescriptionExtension_FullRangeVideo) as? Bool
+        guard fullRange == true else {
+            throw XCTSkip("encoder did not signal video_full_range_flag in the SPS VUI")
+        }
+        let (decoder, _) = makeDecoder()
+        for i in stream.units.indices { XCTAssertEqual(decoder.decode(stream.payload(i)), .submitted) }
+        XCTAssertTrue(waitUntil { decoder.stats.decoded == 2 })
+        let frame = try XCTUnwrap(decoder.mailbox.take())
+        XCTAssertEqual(CVPixelBufferGetPixelFormatType(frame.pixelBuffer), kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                       "a full-range stream must not be squeezed into a limited-range 420v buffer")
+        XCTAssertTrue(YCbCrColorimetry(pixelBuffer: frame.pixelBuffer).fullRange)
+
+        // And a limited-range stream still decodes to 420v.
+        let limited = try H264TestStream.make(width: 160, height: 96, frameCount: 1)
+        let (decoder2, _) = makeDecoder()
+        XCTAssertEqual(decoder2.decode(limited.payload(0)), .submitted)
+        XCTAssertTrue(waitUntil { decoder2.stats.decoded == 1 })
+        XCTAssertEqual(CVPixelBufferGetPixelFormatType(try XCTUnwrap(decoder2.mailbox.take()).pixelBuffer), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
     }
 }

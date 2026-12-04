@@ -52,10 +52,15 @@ struct SessionSnapshot: Equatable, Sendable {
 /// Drives the receiver: both listeners (Wi-Fi mTLS `:9443`, USB loopback `127.0.0.1:9000`), the
 /// single active display session, the decoder, and the iPadOS lifecycle rules.
 ///
-/// Multi-host policy: one active session at a time, keyed by the verified sender `spki_sha256`
-/// (or "USB" for the loopback tunnel). A reconnect from the same key replaces the stale
-/// session; any other sender completes its handshake, receives `busy`, and is closed without
-/// disturbing the active host.
+/// Multi-host policy: one active session at a time. Only a reconnect whose verified Wi-Fi sender
+/// `spki_sha256` matches the active Wi-Fi session's pin replaces it (stale-connection recovery).
+/// Every other sender — another paired host, or any USB connection while a session is active
+/// (USB peers are unauthenticated, so two of them can never be proven to be the same host) —
+/// completes its handshake, receives `busy`, and is closed without disturbing the active host.
+///
+/// Background policy: from `sceneDidEnterBackground` until the scene returns to the foreground,
+/// new connections are refused without `hello` (listeners stay configured and bound), so a
+/// sender's redial loop cannot wake the display while the app is suspended.
 ///
 /// Threading: listeners, sessions, the decoder, and all state below run on `queue`. Public
 /// methods may be called from any thread other than `queue`.
@@ -68,20 +73,21 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
         var resizeDebounce: TimeInterval = 0.3
         var statsInterval: TimeInterval = 1
         var watchdogTimeout: TimeInterval? = 5
+        /// Close a session that has not sent a valid `welcome` this long after `hello`.
+        var welcomeTimeout: TimeInterval? = StreamSession.defaultWelcomeTimeout
+        /// Force-close a session whose final `sleeping`/`closing` frame has not flushed in time.
+        var closeFlushDeadline: TimeInterval = StreamSession.defaultCloseFlushDeadline
+        var maxOutstandingBytes = StreamSession.defaultMaxOutstandingBytes
+        var maxOutstandingInputMessages = StreamSession.defaultMaxOutstandingInputMessages
         var maxFps: UInt32 = 60
     }
 
-    private enum PeerKey: Equatable {
-        case usb
-        case spki(Data)
-
-        init(_ info: SessionPeer) {
-            if info.transport == .wifi, let fp = info.fingerprint {
-                self = .spki(fp.bytes)
-            } else {
-                self = .usb
-            }
-        }
+    /// Whether `incoming` may replace `current`: only a same-pin verified Wi-Fi reconnect.
+    static func canReplace(_ current: SessionPeer, with incoming: SessionPeer) -> Bool {
+        guard current.transport == .wifi, incoming.transport == .wifi,
+              let a = current.fingerprint, let b = incoming.fingerprint
+        else { return false }
+        return a == b
     }
 
     let configuration: Configuration
@@ -114,8 +120,12 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
     private var lastStatsTime = DispatchTime.now()
     private var decodeFPS: Double = 0
     private var rtt: Double?
-    private var wasBackgrounded = false
-    private var backgroundFlush: (@Sendable () -> Void)?
+    /// True from `sceneDidEnterBackground` until the scene returns to the foreground.
+    private var isBackgrounded = false
+    /// The hardware decoder does not survive suspension; reset it on the next foreground.
+    private var needsDecoderReset = false
+    /// Flush callbacks bound to the specific session whose `sleeping` frame they wait for.
+    private var backgroundFlushes: [(session: StreamSession, flush: @Sendable () -> Void)] = []
 
     init(
         configuration: Configuration = Configuration(),
@@ -149,13 +159,41 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
             admission: { [weak self] in self?.admit($0) ?? .busy(activeHost: "unavailable") },
             events: events
         )
+        // The configuration is recorded first (so `ensureListeners` can retry), but the handle
+        // only once `start()` succeeds, so `usbEnabled` never reports a listener that failed.
         let old = withLock { () -> USBLoopbackListener? in
-            defer { usb = listener; usbHello = hello }
+            defer { usb = nil; usbHello = hello }
             return usb
         }
         old?.stop()
-        try listener.start()
+        do {
+            try startListener { try listener.start() }
+        } catch {
+            publishAsync()
+            throw error
+        }
+        withLock { usb = listener }
         publishAsync()
+    }
+
+    #if DEBUG
+    private var _failNextListenerStart: Error?
+    /// Test seam: the next listener `start()` throws this error instead of starting.
+    var failNextListenerStart: Error? {
+        get { withLock { _failNextListenerStart } }
+        set { withLock { _failNextListenerStart = newValue } }
+    }
+    #endif
+
+    private func startListener(_ start: () throws -> Void) throws {
+        #if DEBUG
+        let injected = withLock { () -> Error? in
+            defer { _failNextListenerStart = nil }
+            return _failNextListenerStart
+        }
+        if let injected { throw injected }
+        #endif
+        try start()
     }
 
     func stopUSB() {
@@ -185,11 +223,17 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
             events: events
         )
         let old = withLock { () -> MTLSListener? in
-            defer { wifi = listener; wifiConfig = config }
+            defer { wifi = nil; wifiConfig = config }
             return wifi
         }
         old?.stop()
-        try listener.start()
+        do {
+            try startListener { try listener.start() }
+        } catch {
+            publishAsync()
+            throw error
+        }
+        withLock { wifi = listener }
         publishAsync()
     }
 
@@ -268,11 +312,11 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
 
     // MARK: Outbound
 
+    /// Sends input on the active session once it has a valid `welcome` (subject to its
+    /// outbound backpressure coalescing).
     func send(_ event: InputEvent) {
-        let payload = event.jsonData()
         queue.async { [self] in
-            guard let active, active.welcomed else { return }
-            active.send(payload)
+            active?.sendInput(event)
         }
     }
 
@@ -289,39 +333,63 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
     /// and Stage Manager focus changes must not tear down the display.
     func sceneWillResignActive() {}
 
-    /// `sceneDidEnterBackground`: tell the sender we are sleeping and close once flushed.
-    /// `flushed` is called (on `queue`) when the session is closed or immediately if idle.
+    /// `sceneDidEnterBackground`: stop admitting sessions, tell the sender we are sleeping, and
+    /// close once flushed. `flushed` is called (on `queue`) when that specific session has
+    /// closed — at most `closeFlushDeadline` later, since a stalled flush is force-closed — or
+    /// immediately if idle.
     func sceneDidEnterBackground(flushed: @escaping @Sendable () -> Void) {
         queue.async { [self] in
-            wasBackgrounded = true
+            isBackgrounded = true
+            needsDecoderReset = true
             guard let active else {
                 flushed()
                 return
             }
-            backgroundFlush = flushed
+            backgroundFlushes.append((active, flushed))
             active.sendThenClose(ControlMessage.simple("sleeping"), reason: "receiver sleeping (background)")
         }
+    }
+
+    /// `sceneWillEnterForeground`: admit sessions again and recreate dead listeners.
+    func sceneWillEnterForeground() {
+        ensureListeners()
+        queue.async { [self] in returnToForeground() }
     }
 
     /// `sceneDidBecomeActive`: recreate dead listeners and, if we were backgrounded, reset the
     /// decoder (its hardware session does not survive suspension).
     func sceneDidBecomeActive() {
         ensureListeners()
-        queue.async { [self] in
-            guard wasBackgrounded else { return }
-            wasBackgrounded = false
-            decoder.reset()
-            if active != nil { requestKeyframe() }
-            publish()
-        }
+        queue.async { [self] in returnToForeground() }
+    }
+
+    /// Whether new sessions are currently admitted (false while backgrounded).
+    var isAdmittingSessions: Bool { queue.sync { !isBackgrounded } }
+
+    private func returnToForeground() {
+        isBackgrounded = false
+        guard needsDecoderReset else { return }
+        needsDecoderReset = false
+        decoder.reset()
+        if active != nil { requestKeyframe() }
+        publish()
+    }
+
+    /// Runs `body` on `queue` with the active session (tests and diagnostics).
+    func withActiveSession<T>(_ body: (StreamSession?) -> T) -> T {
+        queue.sync { body(active) }
     }
 
     // MARK: Admission (on `queue`)
 
     private func admit(_ session: StreamSession) -> SessionAdmission {
         dispatchPrecondition(condition: .onQueue(queue))
+        if isBackgrounded {
+            events(.controlFrame(peer: session.peer, type: "refused", summary: "receiver is in the background"))
+            return .refuse(reason: "receiver is in the background")
+        }
         if let current = active {
-            guard PeerKey(current.info) == PeerKey(session.info) else {
+            guard Self.canReplace(current.info, with: session.info) else {
                 events(.controlFrame(peer: session.peer, type: "busy", summary: "active host \(Self.hostLabel(current.info))"))
                 return .busy(activeHost: Self.hostLabel(current.info))
             }
@@ -330,7 +398,12 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
         }
         active = session
         session.watchdogTimeout = configuration.watchdogTimeout
+        session.welcomeTimeout = configuration.welcomeTimeout
+        session.closeFlushDeadline = configuration.closeFlushDeadline
+        session.maxOutstandingBytes = configuration.maxOutstandingBytes
+        session.maxOutstandingInputMessages = configuration.maxOutstandingInputMessages
         session.applyGeometry(pixelsWide: geometry.pixelsWide, pixelsHigh: geometry.pixelsHigh, scale: geometry.scale, maxFps: configuration.maxFps)
+        // The session queue owns the shared mailbox: `reset()` clears it for the new session.
         decoder.reset()
         rtt = nil
         decodeFPS = 0
@@ -354,7 +427,8 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
     }
 
     func session(_ session: StreamSession, didReceiveVideo payload: Data) {
-        guard session === active else { return }
+        // The session already drops pre-`welcome` video; this is defense in depth.
+        guard session === active, session.welcomed else { return }
         decoder.decode(payload)
     }
 
@@ -364,17 +438,17 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
     }
 
     func sessionDidClose(_ session: StreamSession, reason: String) {
-        guard session === active else { return }
-        active = nil
-        stopStatsTimer()
-        decoder.reset()
-        rtt = nil
-        decodeFPS = 0
-        if let flush = backgroundFlush {
-            backgroundFlush = nil
-            flush()
+        let flushes = backgroundFlushes.filter { $0.session === session }.map(\.flush)
+        backgroundFlushes.removeAll { $0.session === session }
+        if session === active {
+            active = nil
+            stopStatsTimer()
+            decoder.reset()
+            rtt = nil
+            decodeFPS = 0
+            publish()
         }
-        publish()
+        flushes.forEach { $0() }
     }
 
     // MARK: Stats & keyframes (on `queue`)

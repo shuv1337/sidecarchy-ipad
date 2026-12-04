@@ -8,8 +8,12 @@ final class RootViewController: UIViewController {
     private let model: Phase0Model
     private let idle: UIHostingController<Phase0View>
     private var streaming: StreamingViewController?
+    /// True while the scene is in the background; applied to any streaming view created then.
+    private(set) var isRenderingPaused = false
 
     private var isStreaming: Bool { streaming != nil }
+    /// The streaming child, while one is embedded.
+    var streamingViewController: StreamingViewController? { streaming }
 
     init(model: Phase0Model) {
         self.model = model
@@ -50,6 +54,12 @@ final class RootViewController: UIViewController {
         model.controller.updateGeometry(DisplayGeometry(points: view.bounds.size, scale: scale))
     }
 
+    /// Synchronously pauses (background) or resumes (foreground) all Metal presentation.
+    func setRenderingPaused(_ paused: Bool) {
+        isRenderingPaused = paused
+        streaming?.setRenderingPaused(paused)
+    }
+
     // MARK: Full-screen presentation
 
     override var prefersStatusBarHidden: Bool { true }
@@ -60,6 +70,7 @@ final class RootViewController: UIViewController {
         guard on != isStreaming else { return }
         if on {
             let vc = StreamingViewController(model: model)
+            vc.setRenderingPaused(isRenderingPaused)
             unembed(idle)
             embed(vc)
             streaming = vc

@@ -19,6 +19,8 @@ final class YCbCrRenderer {
     private let textureCache: CVMetalTextureCache
     /// Colorimetry of the most recent frame (exposed for diagnostics).
     private(set) var lastColorimetry: YCbCrColorimetry = .default
+    /// The most recently committed command buffer (to drain GPU work before backgrounding).
+    private(set) var lastCommittedCommandBuffer: MTLCommandBuffer?
 
     static let supportedFormats: Set<OSType> = [
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -98,6 +100,25 @@ final class YCbCrRenderer {
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         pass.colorAttachments[0].storeAction = .store
         commandBuffer.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
+    }
+
+    /// Commits `commandBuffer` and remembers it as the newest submitted GPU work.
+    func commit(_ commandBuffer: MTLCommandBuffer) {
+        commandBuffer.commit()
+        lastCommittedCommandBuffer = commandBuffer
+    }
+
+    /// Blocks until the newest committed command buffer has been scheduled on the GPU (so no
+    /// submission is still pending when the app enters the background), then waits at most
+    /// `completionBudget` for it to finish. Command buffers on one queue execute in order, so
+    /// this covers every earlier buffer too.
+    func drainSubmittedWork(completionBudget: TimeInterval = 0.1) {
+        guard let commandBuffer = lastCommittedCommandBuffer else { return }
+        commandBuffer.waitUntilScheduled()
+        let deadline = Date().addingTimeInterval(completionBudget)
+        while commandBuffer.status.rawValue < MTLCommandBufferStatus.completed.rawValue, Date() < deadline {
+            usleep(1000)
+        }
     }
 
     func flushTextureCache() {

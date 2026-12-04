@@ -52,8 +52,10 @@ final class Phase0Model {
         let sink = EventSink()
         controller = DisplaySessionController(geometry: geometry, events: sink.handler)
         sink.target = eventHandler()
+        // `DispatchQueue.main.async` is strictly FIFO (unstructured `Task`s are not), so rapid
+        // `streaming` → `idle` → `handshaking` transitions are applied in order.
         controller.onSnapshot = { [weak self] snap in
-            Task { @MainActor in self?.apply(snap) }
+            DispatchQueue.main.async { self?.apply(snap) }
         }
     }
 
@@ -186,13 +188,18 @@ final class Phase0Model {
         controller.sceneDidBecomeActive()
     }
 
+    func sceneWillEnterForeground() {
+        guard !isRunningTests else { return }
+        controller.sceneWillEnterForeground()
+    }
+
     func sceneWillResignActive() {
         controller.sceneWillResignActive()
     }
 
     private func eventHandler() -> TransportEventHandler {
         { [weak self] event in
-            Task { @MainActor in self?.handle(event) }
+            DispatchQueue.main.async { self?.handle(event) }
         }
     }
 

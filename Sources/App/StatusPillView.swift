@@ -51,6 +51,9 @@ struct StatusPillView: View {
             if let rtt = snapshot.rttMilliseconds {
                 Text(String(format: "%.0f ms", rtt)).monospacedDigit()
             }
+            if let dropped = Self.droppedText(snapshot) {
+                Text(dropped).monospacedDigit()
+            }
             Button(role: .destructive) {
                 model.disconnect()
             } label: {
@@ -69,25 +72,36 @@ struct StatusPillView: View {
         .onTapGesture { model.statusExpanded = false }
     }
 
-    private var transportSymbol: String {
+    private var transportSymbol: String { Self.transportSymbol(snapshot) }
+    private var transportText: String { Self.transportText(snapshot) }
+
+    /// A Wi-Fi session is shown as encrypted only when the snapshot carries both the verified
+    /// pinned sender fingerprint and a negotiated TLS 1.3.
+    static func isEncryptedWiFi(_ snapshot: SessionSnapshot) -> Bool {
+        snapshot.transport == .wifi && snapshot.peerFingerprint != nil && snapshot.tlsVersion == "TLS 1.3"
+    }
+
+    static func transportSymbol(_ snapshot: SessionSnapshot) -> String {
         switch snapshot.transport {
-        case .wifi: return "lock.fill"
+        case .wifi: return isEncryptedWiFi(snapshot) ? "lock.fill" : "wifi"
         case .usb: return "cable.connector"
         case nil: return "circle.dashed"
         }
     }
 
-    /// Wi-Fi sessions only exist after the listener verified TLS 1.3, the negotiated ALPN, and the
-    /// pinned sender `spki_sha256`, so a Wi-Fi peer with a fingerprint is an encrypted, mutually
-    /// authenticated session.
-    private var transportText: String {
+    static func transportText(_ snapshot: SessionSnapshot) -> String {
         let state = snapshot.phase == .streaming ? "" : " · Connecting"
         switch snapshot.transport {
-        case .wifi where snapshot.peerFingerprint != nil: return "Encrypted Wi-Fi" + state
+        case .wifi where isEncryptedWiFi(snapshot): return "Encrypted Wi-Fi" + state
         case .wifi: return "Wi-Fi" + state
         case .usb: return "USB-C" + state
         case nil: return "Idle"
         }
+    }
+
+    /// Decoded frames the display never showed (the mailbox replaced them), when any.
+    static func droppedText(_ snapshot: SessionSnapshot) -> String? {
+        snapshot.droppedDecodedFrames > 0 ? "\(snapshot.droppedDecodedFrames) dropped" : nil
     }
 
     private var resolutionText: String {

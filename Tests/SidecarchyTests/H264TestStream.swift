@@ -21,7 +21,7 @@ struct H264TestStream {
     let pps: Data
 
     /// Encodes `frameCount` frames (first is IDR, the rest P-frames unless `keyframeEvery` says otherwise).
-    static func make(width: Int, height: Int, frameCount: Int, keyframeEvery: Int = 0) throws -> H264TestStream {
+    static func make(width: Int, height: Int, frameCount: Int, keyframeEvery: Int = 0, sourceFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) throws -> H264TestStream {
         var sessionOut: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -47,7 +47,7 @@ struct H264TestStream {
 
         let collector = SampleCollector()
         for i in 0..<frameCount {
-            let pixelBuffer = try makeFrame(width: width, height: height, index: i)
+            let pixelBuffer = try makeFrame(width: width, height: height, index: i, format: sourceFormat)
             let forceKey = i == 0 || (keyframeEvery > 0 && i % keyframeEvery == 0)
             let props = forceKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
             let encodeStatus = VTCompressionSessionEncodeFrame(
@@ -125,8 +125,8 @@ struct H264TestStream {
     }
 
     /// NV12 test pattern: a moving luma gradient with neutral chroma.
-    static func makeFrame(width: Int, height: Int, index: Int) throws -> CVPixelBuffer {
-        let pb = try makeNV12(width: width, height: height)
+    static func makeFrame(width: Int, height: Int, index: Int, format: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) throws -> CVPixelBuffer {
+        let pb = try makeNV12(width: width, height: height, format: format)
         CVPixelBufferLockBaseAddress(pb, [])
         defer { CVPixelBufferUnlockBaseAddress(pb, []) }
         let y = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt8.self)

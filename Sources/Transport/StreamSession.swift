@@ -36,6 +36,9 @@ enum SessionAdmission {
     case accept(StreamSessionDelegate)
     /// Send `{"type":"busy","activeHost":...}` and close.
     case busy(activeHost: String)
+    /// Close immediately without sending anything (not even `hello`), e.g. while the receiver
+    /// app is in the background.
+    case refuse(reason: String)
 }
 
 typealias SessionAdmissionHandler = (StreamSession) -> SessionAdmission
@@ -43,8 +46,19 @@ typealias SessionAdmissionHandler = (StreamSession) -> SessionAdmission
 /// Receiver-side pv-3 session over an already-established connection (TLS or USB loopback).
 ///
 /// Sends `hello` on start, reassembles Sender → Receiver frames, forwards them to its delegate,
-/// pings every 2 s once `welcome` arrives, and (optionally) closes when the sender goes silent.
-/// All state is confined to `queue`.
+/// pings every 2 s once a valid `welcome` arrives, and (optionally) closes when the sender goes
+/// silent. All state is confined to `queue`.
+///
+/// Pre-stream deadline: if no valid `welcome` arrives within `welcomeTimeout` after `hello`, the
+/// session closes so a silent peer cannot hold the single active display slot. Video and input
+/// are gated on a validated `welcome`.
+///
+/// Outbound backpressure: Receiver → Sender bytes that the connection has not yet processed are
+/// tracked. At or above the cap, input motion (`touch` moved, `pencil` move/hover, `scroll`) is
+/// coalesced so at most one latest update per motion kind waits between contact transitions;
+/// contact transitions (`began`/`ended`/`cancelled`, pencil `down`/`up`, `proximity`) are always
+/// queued in order, and control messages (`hello`, `ping`, `kf`, `stats`, `sleeping`, `closing`,
+/// `busy`) are never queued or dropped.
 final class StreamSession: @unchecked Sendable {
     let peer: String
     let info: SessionPeer
@@ -57,16 +71,54 @@ final class StreamSession: @unchecked Sendable {
 
     /// Close if nothing arrives for this long after `welcome` (sender pings every 2 s). Nil disables.
     var watchdogTimeout: TimeInterval?
+    /// Close if no valid `welcome` arrives this long after `hello`. Nil disables. Set before `start()`.
+    var welcomeTimeout: TimeInterval? = StreamSession.defaultWelcomeTimeout
+    /// Force-close if a final `sleeping`/`closing`/`busy` frame is not processed within this long.
+    var closeFlushDeadline: TimeInterval = StreamSession.defaultCloseFlushDeadline
+    /// Outbound backpressure thresholds (unprocessed bytes, unprocessed input messages).
+    var maxOutstandingBytes = StreamSession.defaultMaxOutstandingBytes
+    var maxOutstandingInputMessages = StreamSession.defaultMaxOutstandingInputMessages
 
     private var reader = FrameReader(maxLength: Framing.senderToReceiverMax)
     private var pingTimer: DispatchSourceTimer?
+    private var welcomeTimer: DispatchSourceTimer?
+    private var flushTimer: DispatchSourceTimer?
     private var lastReceive = DispatchTime.now()
     private var videoCount = 0
     private var started = false
     private(set) var welcomed = false
+    /// Set as soon as a final frame is queued: nothing but that frame is sent afterwards.
+    private(set) var closing = false
     private(set) var closed = false
 
+    // Outbound accounting.
+    private(set) var outstandingBytes = 0
+    private(set) var outstandingInputMessages = 0
+    private var pendingInput: [PendingInput] = []
+    /// Motion updates merged into an already-queued update while backpressured.
+    private(set) var coalescedInputCount: UInt64 = 0
+    /// Video payloads ignored because they arrived before a valid `welcome`.
+    private(set) var preWelcomeVideoDropped = 0
+
+    #if DEBUG
+    /// Test seam: when true, `.contentProcessed` completions are held (simulating a peer that
+    /// stopped draining the connection) until `releaseHeldSendCompletions()`.
+    var holdSendCompletions = false
+    private var heldCompletions: [() -> Void] = []
+
+    func releaseHeldSendCompletions() {
+        holdSendCompletions = false
+        let held = heldCompletions
+        heldCompletions.removeAll()
+        held.forEach { $0() }
+    }
+    #endif
+
     static let pingInterval: TimeInterval = 2
+    static let defaultWelcomeTimeout: TimeInterval = 5
+    static let defaultCloseFlushDeadline: TimeInterval = 2.5
+    static let defaultMaxOutstandingBytes = 64 * 1024
+    static let defaultMaxOutstandingInputMessages = 64
 
     init(
         connection: NWConnection,
@@ -91,6 +143,7 @@ final class StreamSession: @unchecked Sendable {
         guard !started, !closed else { return }
         started = true
         send(hello.jsonData())
+        startWelcomeTimer()
         receive()
     }
 
@@ -105,22 +158,57 @@ final class StreamSession: @unchecked Sendable {
         next.maxFps = maxFps
         guard next != hello else { return false }
         hello = next
-        guard started, !closed else { return false }
+        guard started, !closed, !closing else { return false }
         send(hello.jsonData())
         return true
     }
 
-    /// Sends one Receiver → Sender JSON payload.
+    /// Sends one Receiver → Sender control payload. Never queued behind input, never dropped
+    /// for backpressure; ignored once the session is closing or closed.
     func send(_ payload: Data) {
-        send(payload, then: nil)
+        guard !closing, !closed else { return }
+        transmit(payload, isInput: false, then: nil)
+    }
+
+    /// Sends one input event, subject to the `welcome` gate and outbound backpressure.
+    func sendInput(_ event: InputEvent) {
+        guard welcomed, !closing, !closed else { return }
+        if pendingInput.isEmpty, !isBackpressured {
+            transmit(event.jsonData(), isInput: true, then: nil)
+        } else {
+            enqueue(event)
+        }
+    }
+
+    /// Input events waiting for the connection to drain.
+    var pendingInputCount: Int { pendingInput.count }
+
+    var isBackpressured: Bool {
+        outstandingBytes >= maxOutstandingBytes || outstandingInputMessages >= maxOutstandingInputMessages
     }
 
     /// Sends a final payload (e.g. `busy`, `closing`, `sleeping`), then closes once it is flushed.
+    /// From this call on nothing else is sent. If the flush stalls for `closeFlushDeadline`, the
+    /// connection is force-cancelled so `sessionDidClose` (and any flush callback) always fires.
     func sendThenClose(_ payload: Data, reason: String) {
-        guard !closed else { return }
-        send(payload) { [weak self] in
+        guard !closed, !closing else { return }
+        closing = true
+        cancelWelcomeTimer()
+        pingTimer?.cancel()
+        pingTimer = nil
+        pendingInput.removeAll()
+        transmit(payload, isInput: false) { [weak self] in
             self?.close(reason)
         }
+        let deadline = closeFlushDeadline
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + deadline)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.closed else { return }
+            self.close("\(reason); final frame not flushed within \(deadline) s", force: true)
+        }
+        flushTimer = timer
+        timer.resume()
     }
 
     /// Answers a second sender: `busy` then close, without ever sending `hello`.
@@ -130,35 +218,123 @@ final class StreamSession: @unchecked Sendable {
         sendThenClose(payload, reason: "busy (active host \(activeHost))")
     }
 
-    func close(_ detail: String) {
+    /// Closes without sending anything (admission refused, e.g. receiver backgrounded).
+    func refuse(_ reason: String) {
+        started = true
+        close("refused: \(reason)", force: true)
+    }
+
+    func close(_ detail: String, force: Bool = false) {
         guard !closed else { return }
         closed = true
         pingTimer?.cancel()
         pingTimer = nil
-        connection.cancel()
+        cancelWelcomeTimer()
+        flushTimer?.cancel()
+        flushTimer = nil
+        pendingInput.removeAll()
+        if force {
+            connection.forceCancel()
+        } else {
+            connection.cancel()
+        }
         events(.closed(peer: peer, detail: detail))
         onClose()
         delegate?.sessionDidClose(self, reason: detail)
     }
 
-    private func send(_ payload: Data, then completion: (@Sendable () -> Void)?) {
+    // MARK: Outbound
+
+    private func transmit(_ payload: Data, isInput: Bool, then completion: (@Sendable () -> Void)?) {
         guard !closed else { return }
+        let frame: Data
         do {
-            let frame = try Framing.frame(payload, maxLength: Framing.receiverToSenderMax)
-            connection.send(content: frame, completion: .contentProcessed { [weak self] error in
-                guard let self else { return }
-                self.queue.async {
-                    if let error {
-                        self.close("send failed: \(error)")
-                    } else {
-                        completion?()
-                    }
-                }
-            })
+            frame = try Framing.frame(payload, maxLength: Framing.receiverToSenderMax)
         } catch {
             close("framing: \(error)")
+            return
+        }
+        let size = frame.count
+        outstandingBytes += size
+        if isInput { outstandingInputMessages += 1 }
+        connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                self.sendCompleted(size: size, isInput: isInput, error: error, then: completion)
+            }
+        })
+    }
+
+    private func sendCompleted(size: Int, isInput: Bool, error: NWError?, then completion: (@Sendable () -> Void)?) {
+        #if DEBUG
+        if holdSendCompletions {
+            heldCompletions.append { [weak self] in
+                self?.sendCompleted(size: size, isInput: isInput, error: error, then: completion)
+            }
+            return
+        }
+        #endif
+        outstandingBytes -= size
+        if isInput { outstandingInputMessages -= 1 }
+        guard !closed else { return }
+        if let error {
+            close("send failed: \(error)")
+            return
+        }
+        completion?()
+        drainPendingInput()
+    }
+
+    private enum MotionKind: Equatable {
+        case touch, pencilMove, pencilHover, scroll
+    }
+
+    private struct PendingInput {
+        var event: InputEvent
+        var motion: MotionKind?
+    }
+
+    private static func motionKind(_ event: InputEvent) -> MotionKind? {
+        switch event {
+        case .touch(phase: .moved, _, _, _): return .touch
+        case .pencil(let s) where s.phase == .move: return .pencilMove
+        case .pencil(let s) where s.phase == .hover: return .pencilHover
+        case .scroll: return .scroll
+        default: return nil
         }
     }
+
+    /// Queues `event`, merging a motion update into the newest queued update of the same kind
+    /// since the last contact transition (scroll deltas accumulate; positions keep the latest).
+    private func enqueue(_ event: InputEvent) {
+        if let kind = Self.motionKind(event) {
+            var i = pendingInput.count - 1
+            while i >= 0, let queuedKind = pendingInput[i].motion {
+                if queuedKind == kind {
+                    if case .scroll(let dx0, let dy0) = pendingInput[i].event, case .scroll(let dx1, let dy1) = event {
+                        pendingInput[i].event = .scroll(dx: dx0 + dx1, dy: dy0 + dy1)
+                    } else {
+                        pendingInput[i].event = event
+                    }
+                    coalescedInputCount += 1
+                    return
+                }
+                i -= 1
+            }
+            pendingInput.append(PendingInput(event: event, motion: kind))
+        } else {
+            pendingInput.append(PendingInput(event: event, motion: nil))
+        }
+    }
+
+    private func drainPendingInput() {
+        while !pendingInput.isEmpty, !isBackpressured, !closing, !closed {
+            let next = pendingInput.removeFirst()
+            transmit(next.event.jsonData(), isInput: true, then: nil)
+        }
+    }
+
+    // MARK: Inbound
 
     private func receive() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
@@ -188,9 +364,39 @@ final class StreamSession: @unchecked Sendable {
         }
     }
 
+    /// Why a `welcome` is unacceptable, or nil if it is compatible (WIRE-PROTOCOL.md §4.2):
+    /// `pv` and `min` (defaulting to `pv`) must be integers with `min <= 3 <= pv`, and `codec`,
+    /// when present, must be one we advertised.
+    static func welcomeProblem(_ msg: ControlMessage, supportedCodecs: [String] = ["h264"]) -> String? {
+        guard let pv = msg.strictUInt32("pv") else { return "pv missing or not an integer" }
+        let min: Int
+        if msg.fields["min"] != nil {
+            guard let m = msg.strictUInt32("min") else { return "min is not an integer" }
+            min = m
+        } else {
+            min = pv
+        }
+        guard min <= pv else { return "min \(min) > pv \(pv)" }
+        guard min <= Wire.protocolVersion, Wire.protocolVersion <= pv else {
+            return "sender supports pv \(min)...\(pv), receiver speaks pv \(Wire.protocolVersion)"
+        }
+        if let codec = msg.fields["codec"] {
+            guard let name = codec as? String, supportedCodecs.contains(name) else { return "unsupported codec \(codec)" }
+        }
+        return nil
+    }
+
     private func handle(_ payload: Data) {
         switch Demux.classify(payload) {
         case .video:
+            guard welcomed else {
+                preWelcomeVideoDropped += 1
+                if preWelcomeVideoDropped == 1 {
+                    events(.controlFrame(peer: peer, type: "video", summary: "dropped before welcome (\(payload.count) B)"))
+                }
+                return
+            }
+            guard !closing else { return }
             videoCount += 1
             if videoCount == 1 || videoCount % 120 == 0 {
                 events(.videoFrame(peer: peer, bytes: payload.count, count: videoCount))
@@ -208,8 +414,18 @@ final class StreamSession: @unchecked Sendable {
                 var summary = "pv=\(pv) min=\(min)"
                 if let codec = msg.string("codec") { summary += " codec=\(codec)" }
                 if let sender = msg.string("senderId") { summary += " senderId=\(sender)" }
+                guard !welcomed else {
+                    events(.controlFrame(peer: peer, type: "welcome", summary: "duplicate ignored (\(summary))"))
+                    return
+                }
+                if let problem = Self.welcomeProblem(msg, supportedCodecs: hello.codecs ?? ["h264"]) {
+                    events(.controlFrame(peer: peer, type: "welcome", summary: "rejected: \(problem) (\(summary))"))
+                    close("incompatible welcome: \(problem)")
+                    return
+                }
                 events(.controlFrame(peer: peer, type: "welcome", summary: summary))
                 welcomed = true
+                cancelWelcomeTimer()
                 startPinging()
             case "pong":
                 if let t = msg.double("t") {
@@ -232,13 +448,32 @@ final class StreamSession: @unchecked Sendable {
         }
     }
 
+    // MARK: Timers
+
+    private func startWelcomeTimer() {
+        guard let timeout = welcomeTimeout, !welcomed else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.welcomed, !self.closing, !self.closed else { return }
+            self.close("no valid welcome within \(timeout) s")
+        }
+        welcomeTimer = timer
+        timer.resume()
+    }
+
+    private func cancelWelcomeTimer() {
+        welcomeTimer?.cancel()
+        welcomeTimer = nil
+    }
+
     private func startPinging() {
         guard pingTimer == nil else { return }
         lastReceive = .now()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: Self.pingInterval)
         timer.setEventHandler { [weak self] in
-            guard let self, !self.closed else { return }
+            guard let self, !self.closed, !self.closing else { return }
             if let timeout = self.watchdogTimeout,
                DispatchTime.now().uptimeNanoseconds - self.lastReceive.uptimeNanoseconds > UInt64(timeout * 1_000_000_000) {
                 self.close("watchdog: no data from sender for \(Int(timeout)) s")

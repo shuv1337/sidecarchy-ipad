@@ -21,7 +21,12 @@ struct DecodedFrame: @unchecked Sendable {
 ///   skipped to "catch up". Back-pressure is handled after decode by the 1-slot `FrameMailbox`.
 /// - Until a decodable IDR (with SPS/PPS) has been seen — at start, after `reset()`, or after any
 ///   decode error — non-IDR access units are dropped and `onNeedKeyframe` is invoked (rate limited).
-/// - A changed SPS/PPS recreates both the format description and the decompression session.
+/// - A changed SPS/PPS recreates both the format description and the decompression session. An
+///   SPS and PPS delivered in different access units are staged until both are present.
+/// - A decode error reported by the output callback invalidates the session, so the recovery IDR
+///   decodes on a fresh one.
+/// - Output from a superseded generation (after `reset()`, a parameter-set change, or an error)
+///   is discarded, never deposited into the mailbox.
 ///
 /// `decode` and `reset` must be called from one serial queue. The lock only guards state shared
 /// with the VideoToolbox output callback, and is never held across a VideoToolbox call.
@@ -34,6 +39,8 @@ final class VideoDecoder: @unchecked Sendable {
         case missingParameterSets
         case formatError(OSStatus)
         case decodeError(OSStatus)
+        /// The payload violated the Annex B bounds (oversized prefix, too many NAL units).
+        case parseError(AnnexBParser.ParseError)
     }
 
     struct Stats: Equatable, Sendable {
@@ -51,7 +58,13 @@ final class VideoDecoder: @unchecked Sendable {
     /// Invoked after each decoded frame is deposited into the mailbox.
     var onFrameDecoded: (@Sendable () -> Void)?
 
-    static let pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    /// NV12 output formats, in preference order. VideoToolbox picks the one matching the
+    /// stream's VUI `video_full_range_flag` (`420v` limited range, `420f` full range), so
+    /// full-range streams are not squeezed into limited range.
+    static let pixelFormats: [OSType] = [
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    ]
 
     private let keyframeRequestInterval: CFTimeInterval
     private let now: @Sendable () -> CFTimeInterval
@@ -62,6 +75,9 @@ final class VideoDecoder: @unchecked Sendable {
     private var session: VTDecompressionSession?
     private var sps: Data?
     private var pps: Data?
+    /// Newest SPS/PPS seen, possibly in different access units, not yet applied.
+    private var stagedSPS: Data?
+    private var stagedPPS: Data?
     private var awaitingKeyframe = true
     private var lastKeyframeRequest: CFTimeInterval = -.infinity
     private var generation: UInt64 = 0
@@ -99,10 +115,11 @@ final class VideoDecoder: @unchecked Sendable {
         return _dimensions
     }
 
-    /// Pixel buffer attributes requested from VideoToolbox: IOSurface-backed, Metal-compatible NV12 (video range).
+    /// Pixel buffer attributes requested from VideoToolbox: IOSurface-backed, Metal-compatible
+    /// NV12, limited (`420v`) or full (`420f`) range as signalled by the stream.
     static var outputAttributes: [CFString: Any] {
         [
-            kCVPixelBufferPixelFormatTypeKey: pixelFormat,
+            kCVPixelBufferPixelFormatTypeKey: pixelFormats.map { NSNumber(value: $0) },
             kCVPixelBufferMetalCompatibilityKey: true,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
         ]
@@ -116,6 +133,8 @@ final class VideoDecoder: @unchecked Sendable {
         formatDescription = nil
         sps = nil
         pps = nil
+        stagedSPS = nil
+        stagedPPS = nil
         _dimensions = nil
         awaitingKeyframe = true
         lastKeyframeRequest = -.infinity
@@ -127,16 +146,31 @@ final class VideoDecoder: @unchecked Sendable {
 
     @discardableResult
     func decode(_ payload: Data) -> Outcome {
-        decode(AnnexBParser.accessUnit(payload))
+        let au: H264AccessUnit
+        do {
+            au = try AnnexBParser.accessUnit(payload)
+        } catch {
+            lock.lock()
+            _stats.decodeErrors += 1
+            awaitingKeyframe = true
+            let request = shouldRequestKeyframeLocked()
+            lock.unlock()
+            if request { onNeedKeyframe?() }
+            return .parseError(error)
+        }
+        return decode(au)
     }
 
     @discardableResult
     func decode(_ au: H264AccessUnit) -> Outcome {
         lock.lock()
-        // 1. Parameter sets: (re)build the format description when they change.
-        let newSPS = au.sps ?? sps
-        let newPPS = au.pps ?? pps
-        if let newSPS, let newPPS, newSPS != sps || newPPS != pps {
+        // 1. Parameter sets: stage them (an SPS may arrive before its PPS), then (re)build the
+        //    format description once both are known and either changed.
+        if let s = au.sps { stagedSPS = s }
+        if let p = au.pps { stagedPPS = p }
+        if let newSPS = stagedSPS ?? sps, let newPPS = stagedPPS ?? pps, newSPS != sps || newPPS != pps {
+            stagedSPS = nil
+            stagedPPS = nil
             let stale = session
             session = nil
             generation &+= 1
@@ -187,11 +221,23 @@ final class VideoDecoder: @unchecked Sendable {
             return .missingParameterSets
         }
 
-        // 3. Session.
+        // 3. Session. Created outside the lock (VTDecompressionSessionCreate may block on XPC);
+        //    the output callback can only invalidate a session, never install one, so the
+        //    format description is re-checked before the new session is stored.
         var activeSession = session
         if activeSession == nil {
-            switch Self.makeSession(formatDescription: fd) {
+            lock.unlock()
+            let created = Self.makeSession(formatDescription: fd)
+            lock.lock()
+            switch created {
             case .success(let s):
+                guard formatDescription === fd, session == nil else {
+                    // Only reachable if `decode`/`reset` broke the single-queue contract.
+                    awaitingKeyframe = true
+                    lock.unlock()
+                    VTDecompressionSessionInvalidate(s)
+                    return .missingParameterSets
+                }
                 session = s
                 activeSession = s
                 _stats.sessionsCreated += 1
@@ -201,6 +247,14 @@ final class VideoDecoder: @unchecked Sendable {
                 lock.unlock()
                 if request { onNeedKeyframe?() }
                 return .formatError(status.status)
+            }
+            // A callback error may have demanded a keyframe while the lock was released.
+            if awaitingKeyframe && !au.isIDR {
+                _stats.droppedAwaitingKeyframe += 1
+                let request = shouldRequestKeyframeLocked()
+                lock.unlock()
+                if request { onNeedKeyframe?() }
+                return .droppedAwaitingKeyframe
             }
         }
         if au.isIDR { awaitingKeyframe = false }
@@ -247,22 +301,43 @@ final class VideoDecoder: @unchecked Sendable {
         return .decodeError(status)
     }
 
-    private func handleOutput(status: OSStatus, imageBuffer: CVImageBuffer?, telemetry: VideoTelemetry?, generation gen: UInt64) {
+    /// Current output generation (tests and diagnostics).
+    var currentGeneration: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return generation
+    }
+
+    /// VideoToolbox output callback (internal for tests).
+    func handleOutput(status: OSStatus, imageBuffer: CVImageBuffer?, telemetry: VideoTelemetry?, generation gen: UInt64) {
         if status != noErr {
             lock.lock()
             guard gen == generation else { lock.unlock(); return }
             _stats.decodeErrors += 1
             awaitingKeyframe = true
+            // The session may be wedged: drop it so the recovery IDR builds a fresh one, and
+            // retire this generation so its remaining output is ignored.
+            let stale = session
+            session = nil
+            generation &+= 1
             let request = shouldRequestKeyframeLocked()
             lock.unlock()
+            if let stale {
+                // Never invalidate a session from inside its own output callback.
+                let box = SessionBox(stale)
+                DispatchQueue.global(qos: .userInitiated).async { VTDecompressionSessionInvalidate(box.session) }
+            }
             if request { onNeedKeyframe?() }
             return
         }
         guard let imageBuffer else { return }
         lock.lock()
+        // Output decoded under a superseded generation (reset, new parameter sets, error) must
+        // not reach the display. Depositing under the lock keeps `reset()` (which bumps the
+        // generation before clearing the mailbox) from interleaving with a stale deposit.
+        guard gen == generation else { lock.unlock(); return }
         _stats.decoded += 1
-        lock.unlock()
         mailbox.deposit(DecodedFrame(pixelBuffer: imageBuffer, telemetry: telemetry, decodedAt: now()))
+        lock.unlock()
         onFrameDecoded?()
     }
 
@@ -348,6 +423,12 @@ final class VideoDecoder: @unchecked Sendable {
         ) == noErr else { return nil }
         return sample
     }
+}
+
+/// Moves a `VTDecompressionSession` to another queue for invalidation.
+private final class SessionBox: @unchecked Sendable {
+    let session: VTDecompressionSession
+    init(_ session: VTDecompressionSession) { self.session = session }
 }
 
 struct OSStatusError: Error, Equatable, Sendable {

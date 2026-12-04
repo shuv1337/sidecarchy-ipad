@@ -18,7 +18,16 @@ final class MTLSListener: @unchecked Sendable {
         var hello: HelloMessage
         /// Restrict to the loopback interface (used by tests).
         var loopbackOnly = false
+        /// At most this many accepted connections may be mid-handshake at once; further
+        /// connections are cancelled immediately (Rev 3: 4).
+        var maxPendingHandshakes = MTLSListener.defaultMaxPendingHandshakes
+        /// A connection that has not completed TLS 1.3 + pin verification within this long is
+        /// cancelled (Rev 3: 5 s).
+        var handshakeTimeout: TimeInterval = MTLSListener.defaultHandshakeTimeout
     }
+
+    static let defaultMaxPendingHandshakes = 4
+    static let defaultHandshakeTimeout: TimeInterval = 5
 
     static let name = "mTLS listener"
     /// The only ALPN this listener offers or accepts. Deliberately not configurable.
@@ -66,6 +75,11 @@ final class MTLSListener: @unchecked Sendable {
     /// Number of connections that have been accepted but not yet authenticated or dropped.
     var trackedConnectionCount: Int {
         queue.sync { pending.count + sessions.count }
+    }
+
+    /// Connections accepted but still mid-handshake.
+    var pendingHandshakeCount: Int {
+        queue.sync { pending.count }
     }
 
     /// True while an `NWListener` exists (not stopped, not failed closed).
@@ -177,7 +191,21 @@ final class MTLSListener: @unchecked Sendable {
         }
         let id = ObjectIdentifier(connection)
         let peer = connection.endpoint.shortDescription
+        guard pending.count < configuration.maxPendingHandshakes else {
+            events(.rejected(peer: peer, reason: .tooManyPendingHandshakes, detail: "\(pending.count) already pending"))
+            connection.forceCancel()
+            return
+        }
         pending[id] = connection
+        let timeout = configuration.handshakeTimeout
+        queue.asyncAfter(deadline: .now() + timeout) { [weak self, weak connection] in
+            // Still pending (not authenticated, failed, or cancelled) after the deadline: drop it.
+            guard let self, let connection, gen == self.generation, self.pending[id] === connection else { return }
+            self.pending[id] = nil
+            connection.stateUpdateHandler = nil
+            connection.forceCancel()
+            self.events(.rejected(peer: peer, reason: .handshakeTimeout, detail: "no completed handshake within \(timeout) s"))
+        }
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection else { return }
             switch state {
@@ -264,6 +292,8 @@ final class MTLSListener: @unchecked Sendable {
         switch admission?(session) {
         case .busy(let activeHost)?:
             session.rejectBusy(activeHost: activeHost)
+        case .refuse(let reason)?:
+            session.refuse(reason)
         case .accept(let delegate)?:
             session.delegate = delegate
             session.start()

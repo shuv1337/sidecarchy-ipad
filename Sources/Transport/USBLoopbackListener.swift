@@ -150,6 +150,8 @@ final class USBLoopbackListener: @unchecked Sendable {
                 switch self.admission?(session) {
                 case .busy(let activeHost)?:
                     session.rejectBusy(activeHost: activeHost)
+                case .refuse(let reason)?:
+                    session.refuse(reason)
                 case .accept(let delegate)?:
                     session.delegate = delegate
                     session.start()

@@ -4,7 +4,7 @@ import UIKit
 /// Full-screen stream: Metal display, input capture layered on top, and the corner status pill.
 final class StreamingViewController: UIViewController {
     private let model: Phase0Model
-    private let displayView: MetalDisplayView
+    let displayView: MetalDisplayView
     private let captureView: InputCaptureView
     private let pill: UIHostingController<StatusPillView>
 
@@ -45,14 +45,26 @@ final class StreamingViewController: UIViewController {
         pill.view.backgroundColor = .clear
         pill.view.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(pill.view)
+        // Inside the safe area so rounded iPad display corners never clip the pill.
+        let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            pill.view.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
-            pill.view.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            pill.view.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+            pill.view.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -8),
         ])
         pill.didMove(toParent: self)
     }
 
+    /// Releases this view's own frame state. The shared mailbox belongs to the session
+    /// controller and is never cleared here.
     func resetDisplay() {
         displayView.clear()
+    }
+
+    func setRenderingPaused(_ paused: Bool) {
+        if paused {
+            displayView.pauseForBackground()
+        } else {
+            displayView.resumeFromBackground()
+        }
     }
 }

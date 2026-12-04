@@ -92,6 +92,15 @@ struct ControlMessage: @unchecked Sendable {
     func double(_ key: String) -> Double? { (fields[key] as? NSNumber)?.doubleValue }
     func string(_ key: String) -> String? { fields[key] as? String }
 
+    /// A JSON integer in `0...UInt32.max`. Rejects booleans, fractional numbers, and non-numbers
+    /// (`int(_:)` would silently truncate `3.5` to `3` or read `true` as `1`).
+    func strictUInt32(_ key: String) -> Int? {
+        guard let n = fields[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        let d = n.doubleValue
+        guard d.isFinite, d == d.rounded(.towardZero), d >= 0, d <= Double(UInt32.max) else { return nil }
+        return Int(d)
+    }
+
     static func ping(t: Double) -> Data {
         Data(#"{"type":"ping","t":\#(JSONText.number(t))}"#.utf8)
     }

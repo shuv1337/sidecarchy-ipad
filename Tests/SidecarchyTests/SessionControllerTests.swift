@@ -26,12 +26,17 @@ final class SessionControllerTests: XCTestCase {
         }
     }
 
-    private func makeController(usbPort: NWEndpoint.Port = .any, watchdog: TimeInterval? = nil) -> DisplaySessionController {
+    private func makeController(
+        usbPort: NWEndpoint.Port = .any,
+        watchdog: TimeInterval? = nil,
+        configure: (inout DisplaySessionController.Configuration) -> Void = { _ in }
+    ) -> DisplaySessionController {
         var config = DisplaySessionController.Configuration()
         config.usbPort = usbPort
         config.wifiPort = .any
         config.wifiLoopbackOnly = true
         config.watchdogTimeout = watchdog
+        configure(&config)
         let c = DisplaySessionController(configuration: config, geometry: geometry, events: recorder.handler)
         controllers.append(c)
         return c
@@ -348,5 +353,276 @@ final class SessionControllerTests: XCTestCase {
         XCTAssertEqual(stats.double("fps"), 0)
         XCTAssertNotNil(stats.int("displayDrops"))
         XCTAssertEqual(Demux.classify(payload), .control)
+    }
+
+    // MARK: USB ownership
+
+    func testSecondUSBConnectionGetsBusyAndDoesNotEvictActiveUSBSession() throws {
+        let c = makeController()
+        let port = try startUSB(c)
+        let a = try welcomedUSBClient(c, port: port)
+
+        let b = connectUSB(port)
+        let busy = try XCTUnwrap(b.waitForFrame("busy"), "second USB connection must be told busy")
+        XCTAssertEqual(busy.string("activeHost"), "USB-C")
+        wait(for: [b.terminal], timeout: 5)
+        XCTAssertEqual(b.frames.count, 1, "busy USB peer receives no hello: \(b.frames.compactMap { controlType($0) })")
+
+        // The healthy incumbent is untouched.
+        XCTAssertNil(a.terminalReason, "active USB session must not be evicted")
+        XCTAssertEqual(c.snapshot.phase, .streaming)
+        c.send(.touch(phase: .began, x: 0.5, y: 0.5, t: nil))
+        XCTAssertNotNil(a.waitForFrame("touch"))
+        XCTAssertTrue(b.frames(ofType: "touch").isEmpty)
+    }
+
+    func testOnlySamePinnedWiFiHostMayReplace() {
+        let fpA = SPKIFingerprint(spkiDER: Data([1, 2, 3]))
+        let fpB = SPKIFingerprint(spkiDER: Data([4, 5, 6]))
+        func wifi(_ fp: SPKIFingerprint?) -> SessionPeer {
+            SessionPeer(transport: .wifi, endpoint: "e", fingerprint: fp, tlsVersion: "TLS 1.3", cipherSuite: nil)
+        }
+        XCTAssertTrue(DisplaySessionController.canReplace(wifi(fpA), with: wifi(fpA)))
+        XCTAssertFalse(DisplaySessionController.canReplace(wifi(fpA), with: wifi(fpB)))
+        XCTAssertFalse(DisplaySessionController.canReplace(wifi(nil), with: wifi(nil)), "unverified peers never match")
+        XCTAssertFalse(DisplaySessionController.canReplace(.usb(endpoint: "a"), with: .usb(endpoint: "b")), "USB never replaces USB")
+        XCTAssertFalse(DisplaySessionController.canReplace(.usb(endpoint: "a"), with: wifi(fpA)))
+        XCTAssertFalse(DisplaySessionController.canReplace(wifi(fpA), with: .usb(endpoint: "a")))
+    }
+
+    // MARK: Background admission
+
+    func testReconnectWhileBackgroundedIsRefusedThenSucceedsAfterForeground() throws {
+        let receiver = try importIdentity("receiver")
+        let host = try importIdentity("sender")
+        let c = makeController()
+        let wifiReady = recorder.expectation("wifi ready") {
+            if case .listenerReady(MTLSListener.name, _) = $0 { return true } else { return false }
+        }
+        try c.startWiFi(identity: receiver, authorizedSenderPins: [v.identities["sender"]!.fingerprint])
+        wait(for: [wifiReady], timeout: 5)
+        let usbPort = try startUSB(c)
+        let wifiPort = try XCTUnwrap(c.wifiPort)
+
+        let flushed = expectation(description: "idle background flush")
+        c.sceneDidEnterBackground { flushed.fulfill() }
+        wait(for: [flushed], timeout: 2)
+        XCTAssertFalse(c.isAdmittingSessions)
+
+        // Linux's sleep-redial over USB: never admitted, never sent hello.
+        let usb = connectUSB(usbPort)
+        wait(for: [usb.terminal], timeout: 5)
+        XCTAssertEqual(usb.rawBytes.count, 0, "backgrounded receiver must not send hello: \(Hex.encode(usb.rawBytes))")
+        // And over Wi-Fi: mTLS may complete, but no session and no hello.
+        let wifi = tlsClient(wifiPort, as: host)
+        wait(for: [wifi.terminal], timeout: 10)
+        XCTAssertTrue(wifi.frames.isEmpty, "backgrounded receiver must not send hello over Wi-Fi")
+        XCTAssertEqual(c.snapshot.phase, .idle)
+
+        // Listeners stay configured and bound throughout.
+        XCTAssertTrue(c.isUSBListening)
+        XCTAssertTrue(c.isWiFiListening)
+        XCTAssertTrue(c.snapshot.usbEnabled)
+        XCTAssertTrue(c.snapshot.wifiEnabled)
+
+        // Foreground again: the same redial now succeeds.
+        c.sceneWillEnterForeground()
+        XCTAssertTrue(waitUntil { c.isAdmittingSessions })
+        let again = try welcomedUSBClient(c, port: usbPort)
+        XCTAssertEqual(again.frames(ofType: "hello").count, 1)
+        XCTAssertEqual(c.snapshot.transport, .usb)
+    }
+
+    // MARK: Background flush deadline
+
+    func testStalledSleepingFlushForceClosesWithinDeadline() throws {
+        let c = makeController { $0.closeFlushDeadline = 0.5 }
+        let port = try startUSB(c)
+        let client = try welcomedUSBClient(c, port: port)
+        // The peer stops draining: `.contentProcessed` never arrives for anything sent from now on.
+        c.withActiveSession { $0?.holdSendCompletions = true }
+
+        let flushed = expectation(description: "background flush callback")
+        let started = Date()
+        c.sceneDidEnterBackground { flushed.fulfill() }
+        XCTAssertTrue(waitUntil(timeout: 1) { c.withActiveSession { $0?.closing } == true })
+        // Nothing else may be queued after `sleeping`.
+        c.send(.touch(phase: .began, x: 0.1, y: 0.1, t: nil))
+        wait(for: [flushed], timeout: 3)
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.4, "closed before the flush deadline")
+        XCTAssertLessThan(elapsed, 2.0, "a stalled flush must be force-closed at the deadline")
+        wait(for: [client.terminal], timeout: 5)
+        XCTAssertNotNil(client.frames(ofType: "sleeping").first)
+        XCTAssertTrue(client.frames(ofType: "touch").isEmpty, "no input after sleeping")
+        XCTAssertTrue(waitUntil { c.snapshot.phase == .idle })
+        XCTAssertNil(c.withActiveSession { $0 })
+    }
+
+    func testSendThenCloseBlocksFurtherFrames() throws {
+        let c = makeController()
+        let port = try startUSB(c)
+        let client = try welcomedUSBClient(c, port: port)
+        c.withActiveSession { $0?.holdSendCompletions = true }
+        c.disconnect()
+        XCTAssertTrue(waitUntil { c.withActiveSession { $0?.closing } == true })
+        c.send(.touch(phase: .began, x: 0.1, y: 0.1, t: nil))
+        c.withActiveSession { session in
+            session?.send(ControlMessage.simple("kf"))
+            session?.send(ControlMessage.ping(t: 1))
+            session?.releaseHeldSendCompletions()
+        }
+        wait(for: [client.terminal], timeout: 5)
+        XCTAssertEqual(client.frames.compactMap { controlType($0) }.last, "closing")
+        XCTAssertTrue(client.frames(ofType: "touch").isEmpty)
+        XCTAssertTrue(client.frames(ofType: "kf").isEmpty)
+    }
+
+    // MARK: Pre-stream deadlines and welcome validation
+
+    func testMissingWelcomeTimesOutAndFreesTheSlot() throws {
+        let c = makeController { $0.welcomeTimeout = 0.4 }
+        let port = try startUSB(c)
+        let silent = connectUSB(port)
+        XCTAssertNotNil(silent.waitForFrame("hello"))
+        XCTAssertEqual(c.snapshot.phase, .handshaking)
+        wait(for: [silent.terminal], timeout: 3)
+        XCTAssertTrue(waitUntil { c.snapshot.phase == .idle }, "a silent peer must not hold the active slot")
+        XCTAssertTrue(silent.frames(ofType: "ping").isEmpty)
+        // The slot is free for the next sender.
+        let next = try welcomedUSBClient(c, port: port)
+        XCTAssertTrue(next.frames(ofType: "busy").isEmpty)
+    }
+
+    func testIncompatibleWelcomeIsRejected() throws {
+        let c = makeController()
+        let port = try startUSB(c)
+        let bad = [
+            #"{"type":"welcome","pv":2,"min":1}"#,
+            #"{"type":"welcome","pv":5,"min":4}"#,
+            #"{"type":"welcome","pv":3,"min":1,"codec":"hevc"}"#,
+            #"{"type":"welcome","pv":"3","min":1}"#,
+            #"{"type":"welcome","pv":3.5,"min":1}"#,
+            #"{"type":"welcome","pv":true}"#,
+            #"{"type":"welcome"}"#,
+        ]
+        for json in bad {
+            let client = connectUSB(port)
+            XCTAssertNotNil(client.waitForFrame("hello"), json)
+            try client.send(Data(json.utf8))
+            wait(for: [client.terminal], timeout: 5)
+            XCTAssertTrue(client.frames(ofType: "ping").isEmpty, "no ping after rejected \(json)")
+            XCTAssertTrue(waitUntil { c.snapshot.phase == .idle }, json)
+        }
+        XCTAssertFalse(recorder.all.contains {
+            if case .controlFrame(_, "welcome", let summary) = $0 { return !summary.hasPrefix("rejected") } else { return false }
+        }, "no invalid welcome may be accepted")
+    }
+
+    func testWelcomeCompatibilityRules() {
+        func problem(_ json: String) -> String? {
+            StreamSession.welcomeProblem(ControlMessage(payload: Data(json.utf8))!)
+        }
+        XCTAssertNil(problem(#"{"type":"welcome","pv":3,"min":1,"codec":"h264"}"#))
+        XCTAssertNil(problem(#"{"type":"welcome","pv":3}"#), "min defaults to pv")
+        XCTAssertNil(problem(#"{"type":"welcome","pv":4,"min":2}"#), "newer sender that still supports pv 3")
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":4}"#), "pv 4 only")
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":3,"min":4}"#), "min > pv")
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":3,"min":"1"}"#))
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":3,"codec":null}"#))
+        XCTAssertNotNil(problem(#"{"type":"welcome","pv":-3}"#))
+    }
+
+    func testVideoIsGatedOnWelcomeButPreWelcomePingIsAllowed() throws {
+        let stream = try H264TestStream.make(width: 160, height: 96, frameCount: 2)
+        let c = makeController()
+        let port = try startUSB(c)
+        let client = connectUSB(port)
+        XCTAssertNotNil(client.waitForFrame("hello"))
+
+        // USB health ping before welcome: accepted, session stays up.
+        try client.send(Data(#"{"type":"ping","drops":0,"capFps":60}"#.utf8))
+        // Video before welcome: never decoded, never triggers a keyframe request.
+        try client.send(stream.payload(0))
+        try client.send(stream.payload(1))
+        _ = waitUntil(timeout: 0.5) { false }
+        XCTAssertNil(client.terminalReason, "pre-welcome ping must not close the session")
+        XCTAssertEqual(c.snapshot.phase, .handshaking)
+        XCTAssertEqual(c.decoder.stats.submitted, 0, "video before welcome must not be decoded")
+        XCTAssertEqual(c.decoder.stats.droppedAwaitingKeyframe, 0)
+        XCTAssertTrue(client.frames(ofType: "kf").isEmpty)
+        XCTAssertEqual(c.withActiveSession { $0?.preWelcomeVideoDropped }, 2)
+
+        try client.send(Data(#"{"type":"welcome","pv":3,"min":1,"codec":"h264"}"#.utf8))
+        XCTAssertTrue(waitUntil { c.snapshot.phase == .streaming })
+        try client.send(stream.payload(0))
+        XCTAssertTrue(waitUntil { c.decoder.stats.decoded == 1 }, "\(c.decoder.stats)")
+    }
+
+    // MARK: Outbound backpressure
+
+    func testBackpressureCoalescesMotionAndPreservesTransitionsAndControl() throws {
+        let c = makeController { $0.maxOutstandingInputMessages = 4 }
+        let port = try startUSB(c)
+        let client = try welcomedUSBClient(c, port: port)
+        c.withActiveSession { $0?.holdSendCompletions = true }
+
+        // Fills the 4-message window.
+        c.send(.touch(phase: .began, x: 0.10, y: 0.5, t: nil))
+        for x in [0.11, 0.12, 0.13] { c.send(.touch(phase: .moved, x: x, y: 0.5, t: nil)) }
+        // Backpressured from here on.
+        for i in 1...20 { c.send(.touch(phase: .moved, x: 0.2 + Double(i) / 100, y: 0.5, t: nil)) }
+        c.send(.touch(phase: .ended, x: 0.40, y: 0.5, t: nil))
+        for _ in 1...5 { c.send(.scroll(dx: 1, dy: -2)) }
+        c.send(.pencil(.init(phase: .down, x: 0.6, y: 0.6, pressure: 0.5, azimuth: 0, altitude: 1, rotation: nil, t: nil)))
+        for i in 1...3 { c.send(.pencil(.init(phase: .move, x: 0.6 + Double(i) / 100, y: 0.6, pressure: 0.5, azimuth: 0, altitude: 1, rotation: nil, t: nil))) }
+        c.send(.pencil(.init(phase: .up, x: 0.63, y: 0.6, pressure: 0, azimuth: 0, altitude: 1, rotation: nil, t: nil)))
+
+        XCTAssertNotNil(client.waitForFrame("touch", atLeast: 4))
+        _ = waitUntil(timeout: 0.3) { false }
+        XCTAssertEqual(client.frames(ofType: "touch").count, 4, "nothing beyond the window while backpressured")
+        let (pending, coalesced) = c.withActiveSession { ($0?.pendingInputCount, $0?.coalescedInputCount) }
+        XCTAssertEqual(pending, 6, "moved, ended, scroll, pencil down, pencil move, pencil up")
+        XCTAssertEqual(coalesced, 19 + 4 + 2)
+        // Control messages bypass the input queue.
+        c.withActiveSession { $0?.send(ControlMessage.simple("kf")) }
+        XCTAssertNotNil(client.waitForFrame("kf"))
+
+        c.withActiveSession { $0?.releaseHeldSendCompletions() }
+        XCTAssertNotNil(client.waitForFrame("pencil", atLeast: 3))
+        let touches = client.frames(ofType: "touch")
+        XCTAssertEqual(touches.compactMap { $0.string("phase") }, ["began", "moved", "moved", "moved", "moved", "ended"])
+        XCTAssertEqual(touches[4].double("x") ?? 0, 0.40, accuracy: 1e-9, "only the latest motion survives")
+        let scrolls = client.frames(ofType: "scroll")
+        XCTAssertEqual(scrolls.count, 1)
+        XCTAssertEqual(scrolls.first?.double("dx"), 5, "scroll deltas accumulate")
+        XCTAssertEqual(scrolls.first?.double("dy"), -10)
+        let pencils = client.frames(ofType: "pencil")
+        XCTAssertEqual(pencils.compactMap { $0.string("phase") }, ["down", "move", "up"])
+        XCTAssertEqual(pencils[1].double("x") ?? 0, 0.63, accuracy: 1e-9)
+
+        // Terminal control still goes out.
+        c.disconnect()
+        XCTAssertNotNil(client.waitForFrame("closing"))
+        wait(for: [client.terminal], timeout: 5)
+    }
+
+    // MARK: Listener handles
+
+    func testListenerHandleIsStoredOnlyAfterSuccessfulStart() throws {
+        let c = makeController()
+        _ = try startUSB(c)
+        XCTAssertTrue(waitUntil { c.snapshot.usbEnabled })
+
+        struct Injected: Error {}
+        c.failNextListenerStart = Injected()
+        XCTAssertThrowsError(try c.startUSB(receiverID: nil))
+        XCTAssertFalse(c.isUSBListening)
+        XCTAssertNil(c.usbPort)
+        XCTAssertTrue(waitUntil { !c.snapshot.usbEnabled }, "a listener whose start() threw must not be reported as enabled")
+
+        // The configuration is kept, so becoming active retries it.
+        XCTAssertEqual(c.ensureListeners(), [USBLoopbackListener.name])
+        XCTAssertTrue(waitUntil { c.isUSBListening && c.snapshot.usbEnabled })
     }
 }

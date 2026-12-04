@@ -58,24 +58,63 @@ struct H264AccessUnit: Sendable {
 
 /// Annex B byte-stream parsing (WIRE-PROTOCOL.md §3).
 enum AnnexBParser {
+    /// Largest telemetry prefix accepted before the first start code.
+    static let maxTelemetryPrefixBytes = 64 * 1024
+    /// Most NAL units accepted in one access unit (multi-slice 4K pictures stay far below this).
+    static let maxNALUnitsPerAccessUnit = 256
+
+    enum ParseError: Error, Equatable, CustomStringConvertible {
+        case telemetryPrefixTooLarge(Int)
+        case tooManyNALUnits(limit: Int)
+
+        var description: String {
+            switch self {
+            case .telemetryPrefixTooLarge(let n): return "telemetry prefix of \(n)+ bytes exceeds \(AnnexBParser.maxTelemetryPrefixBytes)"
+            case .tooManyNALUnits(let limit): return "more than \(limit) NAL units in one access unit"
+            }
+        }
+    }
+
     /// Splits a payload into its optional telemetry prefix and NAL units.
     ///
-    /// Accepts both 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes. Emulation-prevention
-    /// sequences (`00 00 03`) inside a NAL are left untouched.
-    static func split(_ payload: Data) -> (prefix: Data?, nalus: [NALUnit]) {
+    /// Accepts 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes, and any run of extra
+    /// leading zero bytes (`zero_byte` / `trailing_zero_8bits`), which belong to neither the
+    /// prefix nor the previous NAL. Emulation-prevention sequences (`00 00 03`) inside a NAL are
+    /// left untouched.
+    ///
+    /// Working memory is bounded before anything is materialized: the scan stops with an error
+    /// once the prefix exceeds `maxTelemetryPrefixBytes` or the start-code count exceeds
+    /// `maxNALUnitsPerAccessUnit`.
+    static func split(_ payload: Data) throws(ParseError) -> (prefix: Data?, nalus: [NALUnit]) {
         let base = payload.startIndex
         let count = payload.count
         var starts: [(codeStart: Int, nalStart: Int)] = []
+        var failure: ParseError?
         payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             var i = 0
             while i + 3 <= count {
+                if starts.isEmpty, i > maxTelemetryPrefixBytes + 3 {
+                    failure = .telemetryPrefixTooLarge(i)
+                    return
+                }
                 if p[i + 2] > 1 {
                     i += 3
                     continue
                 }
                 if p[i] == 0, p[i + 1] == 0, p[i + 2] == 1 {
-                    let codeStart = (i > 0 && p[i - 1] == 0) ? i - 1 : i
+                    // Absorb every preceding zero byte, but never past the previous NAL's first byte.
+                    let floor = starts.last?.nalStart ?? 0
+                    var codeStart = i
+                    while codeStart > floor, p[codeStart - 1] == 0 { codeStart -= 1 }
+                    if starts.isEmpty, codeStart > maxTelemetryPrefixBytes {
+                        failure = .telemetryPrefixTooLarge(codeStart)
+                        return
+                    }
+                    guard starts.count < maxNALUnitsPerAccessUnit else {
+                        failure = .tooManyNALUnits(limit: maxNALUnitsPerAccessUnit)
+                        return
+                    }
                     starts.append((codeStart, i + 3))
                     i += 3
                     continue
@@ -83,7 +122,11 @@ enum AnnexBParser {
                 i += 1
             }
         }
-        guard !starts.isEmpty else { return (nil, []) }
+        if let failure { throw failure }
+        guard !starts.isEmpty else {
+            if count > maxTelemetryPrefixBytes { throw ParseError.telemetryPrefixTooLarge(count) }
+            return (nil, [])
+        }
         let prefix: Data? = starts[0].codeStart > 0 ? payload.subdata(in: base..<(base + starts[0].codeStart)) : nil
         var nalus: [NALUnit] = []
         nalus.reserveCapacity(starts.count)
@@ -96,8 +139,8 @@ enum AnnexBParser {
     }
 
     /// Parses one sender video payload into a decoder-ready access unit.
-    static func accessUnit(_ payload: Data) -> H264AccessUnit {
-        let (prefix, nalus) = split(payload)
+    static func accessUnit(_ payload: Data) throws(ParseError) -> H264AccessUnit {
+        let (prefix, nalus) = try split(payload)
         var sps: Data?
         var pps: Data?
         var sample: [NALUnit] = []
