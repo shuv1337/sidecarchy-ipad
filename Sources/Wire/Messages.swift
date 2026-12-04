@@ -13,6 +13,7 @@ enum Wire {
 /// Receiver → Sender `hello` (WIRE-PROTOCOL.md §4.1).
 ///
 /// Encoded with a fixed key order so the bytes are stable and diff-able against shared vectors.
+/// There is intentionally no `cursorPort` field: Wi-Fi TLS sessions MUST omit it.
 struct HelloMessage: Equatable, Sendable {
     var pixelsWide: UInt32
     var pixelsHigh: UInt32
@@ -22,6 +23,15 @@ struct HelloMessage: Equatable, Sendable {
     var pv: UInt32? = UInt32(Wire.protocolVersion)
     var app: String? = Wire.appName
     var codecs: [String]? = ["h264"]
+
+    /// The mandatory Wi-Fi TLS form (WIRE-PROTOCOL.md §4.1): `id` is the pinned receiver ID and
+    /// `pv` is exactly `3`, regardless of what the caller supplied.
+    func stampedForStreaming(receiverID: String) -> HelloMessage {
+        var hello = self
+        hello.id = receiverID
+        hello.pv = UInt32(Wire.protocolVersion)
+        return hello
+    }
 
     func jsonData() -> Data {
         var fields: [String] = [

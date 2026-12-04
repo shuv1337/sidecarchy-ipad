@@ -5,33 +5,45 @@ import Security
 /// TLS 1.3 mutually-authenticated streaming listener (default TCP `:9443`, ALPN `sidecarchy-od/3`).
 ///
 /// Authentication is exactly: TLS 1.3 `CertificateVerify` (performed by the TLS stack) plus a
-/// constant-time comparison of `SHA-256(client leaf DER SPKI)` against the authorized sender pins.
+/// constant-time comparison of `SHA-256(client leaf DER SPKI)` against the authorized sender pins,
+/// where the peer must present exactly one leaf with the 91-byte P-256 SPKI profile.
 /// No `SecTrustEvaluate*`, no CA roots, no validity-date checks.
 final class MTLSListener: @unchecked Sendable {
     struct Configuration: Sendable {
         var port: NWEndpoint.Port = NWEndpoint.Port(rawValue: Wire.streamingPort)!
         var identity: DeviceIdentity
         var authorizedSenderPins: [SPKIFingerprint]
+        /// Display geometry and descriptive fields. The listener always overwrites `id` with the
+        /// identity's derived ID and `pv` with `3` (WIRE-PROTOCOL.md §4.1); see `streamingHello`.
         var hello: HelloMessage
-        var alpn: String = Wire.alpnStreaming
         /// Restrict to the loopback interface (used by tests).
         var loopbackOnly = false
     }
 
     static let name = "mTLS listener"
+    /// The only ALPN this listener offers or accepts. Deliberately not configurable.
+    static let alpn = Wire.alpnStreaming
 
     let configuration: Configuration
+    /// The exact `hello` sent on every accepted session.
+    let streamingHello: HelloMessage
     private let events: TransportEventHandler
     private let queue = DispatchQueue(label: "dev.shuv.sidecarchy.mtls")
+    private let pins: PinSet
+
+    // State below is confined to `queue`.
+    /// Bumped on every `start()`/`stop()`; callbacks from an older generation are discarded.
+    private var generation: UInt64 = 0
     private var listener: NWListener?
+    /// Every accepted connection from `newConnectionHandler` until it is authenticated or dropped.
     private var pending: [ObjectIdentifier: NWConnection] = [:]
     private var sessions: [ObjectIdentifier: StreamSession] = [:]
-    private let pins: PinSet
 
     init(configuration: Configuration, events: @escaping TransportEventHandler) {
         self.configuration = configuration
         self.events = events
         pins = PinSet(configuration.authorizedSenderPins)
+        streamingHello = configuration.hello.stampedForStreaming(receiverID: configuration.identity.deviceID)
     }
 
     /// Bound port once ready (useful when configured with `.any`).
@@ -39,84 +51,113 @@ final class MTLSListener: @unchecked Sendable {
         queue.sync { listener?.port?.rawValue }
     }
 
+    /// Number of connections that have been accepted but not yet authenticated or dropped.
+    var trackedConnectionCount: Int {
+        queue.sync { pending.count + sessions.count }
+    }
+
     func start() throws {
         guard let localIdentity = configuration.identity.makeSecIdentity() else {
             throw KeychainError.cf("sec_identity_create", "could not wrap SecIdentity")
         }
-        let events = self.events
-        let tls = TLSProfile.options(
-            identity: localIdentity,
-            alpn: [configuration.alpn],
-            requirePeerCertificate: true,
-            verifyQueue: queue,
-            verify: { [pins] verdict in
-                switch verdict {
-                case .authorized:
-                    return true
-                case .unauthorized(let fp):
-                    let reason: RejectReason = pins.pins.isEmpty ? .noAuthorizedPins : .pinMismatch
-                    events(.rejected(peer: "handshake", reason: reason, detail: "peer=\(fp.short)"))
-                    return false
-                case .noCertificate:
-                    events(.rejected(peer: "handshake", reason: .noClientCertificate, detail: ""))
-                    return false
-                case .malformed(let why):
-                    events(.rejected(peer: "handshake", reason: .malformedCertificate, detail: why))
-                    return false
-                }
-            },
-            pins: pins
-        )
-        let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
-        params.allowLocalEndpointReuse = false
-        if configuration.loopbackOnly {
-            params.requiredInterfaceType = .loopback
-            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: configuration.port)
+        try queue.sync {
+            stopLocked()
+            generation &+= 1
+            let gen = generation
+            let tls = TLSProfile.options(
+                identity: localIdentity,
+                alpn: [Self.alpn],
+                requirePeerCertificate: true,
+                verifyQueue: queue,
+                verify: { [weak self] verdict in
+                    // Runs on `queue`.
+                    guard let self, self.generation == gen else { return false }
+                    return self.handshakeVerdict(verdict)
+                },
+                pins: pins
+            )
+            let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+            params.allowLocalEndpointReuse = false
+            let listener: NWListener
+            if configuration.loopbackOnly {
+                params.requiredInterfaceType = .loopback
+                params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: configuration.port)
+                listener = try NWListener(using: params)
+            } else {
+                listener = try NWListener(using: params, on: configuration.port)
+            }
+            listener.stateUpdateHandler = { [weak self] state in
+                self?.handleListenerState(state, generation: gen)
+            }
+            listener.newConnectionHandler = { [weak self] connection in
+                self?.accept(connection, generation: gen)
+            }
+            self.listener = listener
+            listener.start(queue: queue)
         }
-        let listener: NWListener
-        if configuration.loopbackOnly {
-            listener = try NWListener(using: params)
-        } else {
-            listener = try NWListener(using: params, on: configuration.port)
-        }
-        listener.stateUpdateHandler = { [weak self] state in
-            self?.handleListenerState(state)
-        }
-        listener.newConnectionHandler = { [weak self] connection in
-            self?.accept(connection)
-        }
-        queue.sync { self.listener = listener }
-        listener.start(queue: queue)
     }
 
+    /// Stops listening and immediately cancels every pending (mid-handshake) and active connection.
     func stop() {
-        queue.sync {
-            listener?.cancel()
-            listener = nil
-            for c in pending.values { c.cancel() }
-            pending.removeAll()
-            let active = Array(sessions.values)
-            sessions.removeAll()
-            for s in active { s.close("listener stopped") }
-        }
+        queue.sync { stopLocked() }
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    private func stopLocked() {
+        generation &+= 1
+        listener?.cancel()
+        listener = nil
+        let inFlight = Array(pending.values)
+        pending.removeAll()
+        for c in inFlight {
+            c.stateUpdateHandler = nil
+            c.forceCancel()
+        }
+        let active = Array(sessions.values)
+        sessions.removeAll()
+        for s in active { s.close("listener stopped") }
+    }
+
+    private func handshakeVerdict(_ verdict: PeerVerdict) -> Bool {
+        switch verdict {
+        case .authorized:
+            return true
+        case .unauthorized(let fp):
+            let reason: RejectReason = pins.pins.isEmpty ? .noAuthorizedPins : .pinMismatch
+            events(.rejected(peer: "handshake", reason: reason, detail: "peer=\(fp.short)"))
+        case .noCertificate:
+            events(.rejected(peer: "handshake", reason: .noClientCertificate, detail: ""))
+        case .chainNotSingleLeaf(let n):
+            events(.rejected(peer: "handshake", reason: .chainNotSingleLeaf, detail: "\(n) certificates"))
+        case .notP256SPKI(let n):
+            events(.rejected(peer: "handshake", reason: .notP256SPKI, detail: "SPKI \(n) bytes"))
+        case .malformed(let why):
+            events(.rejected(peer: "handshake", reason: .malformedCertificate, detail: why))
+        }
+        return false
+    }
+
+    private func handleListenerState(_ state: NWListener.State, generation gen: UInt64) {
+        if case .cancelled = state {
+            events(.listenerStopped(name: Self.name))
+            return
+        }
+        guard gen == generation else { return }
         switch state {
         case .ready:
             events(.listenerReady(name: Self.name, port: listener?.port?.rawValue ?? 0))
         case .failed(let error), .waiting(let error):
             events(.listenerFailed(name: Self.name, detail: "\(error)"))
-            listener?.cancel()
-            listener = nil
-        case .cancelled:
-            events(.listenerStopped(name: Self.name))
+            stopLocked()
         default:
             break
         }
     }
 
-    private func accept(_ connection: NWConnection) {
+    private func accept(_ connection: NWConnection, generation gen: UInt64) {
+        guard gen == generation, listener != nil else {
+            connection.forceCancel()
+            return
+        }
         let id = ObjectIdentifier(connection)
         let peer = connection.endpoint.shortDescription
         pending[id] = connection
@@ -124,10 +165,15 @@ final class MTLSListener: @unchecked Sendable {
             guard let self, let connection else { return }
             switch state {
             case .ready:
-                self.pending[id] = nil
+                // Only start auth/framing if this accept still belongs to the live listener.
+                guard gen == self.generation, self.pending.removeValue(forKey: id) != nil else {
+                    connection.stateUpdateHandler = nil
+                    connection.forceCancel()
+                    return
+                }
                 self.authenticated(connection, id: id, peer: peer)
             case .failed(let error), .waiting(let error):
-                if self.pending.removeValue(forKey: id) != nil {
+                if self.pending.removeValue(forKey: id) != nil, gen == self.generation {
                     self.events(.rejected(peer: peer, reason: .tlsFailure, detail: "\(error)"))
                 }
                 connection.cancel()
@@ -140,7 +186,8 @@ final class MTLSListener: @unchecked Sendable {
         connection.start(queue: queue)
     }
 
-    /// Post-handshake enforcement: TLS 1.3, exact negotiated ALPN, and (defense in depth) the pin again.
+    /// Post-handshake enforcement: TLS 1.3, exact negotiated ALPN, and (defense in depth) the
+    /// single-leaf P-256 pin check again.
     private func authenticated(_ connection: NWConnection, id: ObjectIdentifier, peer: String) {
         guard let facts = TLSProfile.handshakeFacts(of: connection) else {
             reject(connection, peer: peer, .tlsFailure, "no TLS metadata")
@@ -154,12 +201,12 @@ final class MTLSListener: @unchecked Sendable {
             reject(connection, peer: peer, .alpnMissing, "")
             return
         }
-        guard alpn == configuration.alpn else {
+        guard alpn == Self.alpn else {
             reject(connection, peer: peer, .alpnMismatch, "negotiated \(alpn)")
             return
         }
         let fp: SPKIFingerprint
-        switch TLSProfile.verdict(forLeafDER: facts.peerLeafDER, pins: pins) {
+        switch TLSProfile.verdict(forChain: facts.peerChain, pins: pins) {
         case .authorized(let f):
             fp = f
         case .unauthorized(let f):
@@ -167,6 +214,12 @@ final class MTLSListener: @unchecked Sendable {
             return
         case .noCertificate:
             reject(connection, peer: peer, .noClientCertificate, "post-handshake")
+            return
+        case .chainNotSingleLeaf(let n):
+            reject(connection, peer: peer, .chainNotSingleLeaf, "post-handshake \(n) certificates")
+            return
+        case .notP256SPKI(let n):
+            reject(connection, peer: peer, .notP256SPKI, "post-handshake SPKI \(n) bytes")
             return
         case .malformed(let why):
             reject(connection, peer: peer, .malformedCertificate, why)
@@ -176,7 +229,7 @@ final class MTLSListener: @unchecked Sendable {
         let session = StreamSession(
             connection: connection,
             peer: peer,
-            hello: configuration.hello,
+            hello: streamingHello,
             queue: queue,
             events: events,
             onClose: { [weak self] in self?.sessions[id] = nil }

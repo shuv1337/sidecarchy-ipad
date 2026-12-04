@@ -55,20 +55,31 @@ enum KeychainError: Error, CustomStringConvertible {
 /// Prefers a Secure Enclave P-256 key; when Secure Enclave key generation or `SecIdentity`
 /// binding fails it falls back to a non-exportable software Keychain P-256 key and records why.
 final class IdentityStore: @unchecked Sendable {
+    /// `SecItemCopyMatching`-shaped Keychain read. Injectable so tests can simulate transient failures.
+    typealias CopyMatching = @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+
     let tag: String
     private let lock = NSLock()
+    private let copyMatching: CopyMatching
 
-    init(tag: String = "dev.shuv.sidecarchy.identity.v1") {
+    init(tag: String = "dev.shuv.sidecarchy.identity.v1", copyMatching: @escaping CopyMatching = { SecItemCopyMatching($0, $1) }) {
         self.tag = tag
+        self.copyMatching = copyMatching
     }
 
     private var tagData: Data { Data(tag.utf8) }
 
-    /// Returns the existing identity or creates one.
+    /// Returns the existing identity, or creates one only when the private key is genuinely
+    /// absent (`errSecItemNotFound`).
+    ///
+    /// Any other Keychain failure (locked device, interaction not allowed, corrupted item, …) is
+    /// thrown without deleting or regenerating anything, so a transient error can never rotate a
+    /// paired identity. If the key exists but its certificate is missing, a new certificate is
+    /// issued for the *same* key, so the SPKI pin is unchanged.
     func loadOrCreate(preferSecureEnclave: Bool = true) throws -> DeviceIdentity {
         lock.lock()
         defer { lock.unlock() }
-        if let existing = try? loadLocked() { return existing }
+        if let existing = try loadLocked() { return existing }
         deleteLocked()
         return try createLocked(preferSecureEnclave: preferSecureEnclave)
     }
@@ -89,7 +100,8 @@ final class IdentityStore: @unchecked Sendable {
 
     // MARK: Load
 
-    private func loadLocked() throws -> DeviceIdentity {
+    /// `nil` only when the private key is definitively absent. Throws on every other failure.
+    private func loadLocked() throws -> DeviceIdentity? {
         let keyQuery: [CFString: Any] = [
             kSecClass: kSecClassKey,
             kSecAttrKeyClass: kSecAttrKeyClassPrivate,
@@ -99,13 +111,20 @@ final class IdentityStore: @unchecked Sendable {
             kSecMatchLimit: kSecMatchLimitOne,
         ]
         var keyResult: CFTypeRef?
-        let keyStatus = SecItemCopyMatching(keyQuery as CFDictionary, &keyResult)
-        guard keyStatus == errSecSuccess, let attrs = keyResult as? [CFString: Any], let keyRef = attrs[kSecValueRef] else {
+        let keyStatus = copyMatching(keyQuery as CFDictionary, &keyResult)
+        if keyStatus == errSecItemNotFound { return nil }
+        guard keyStatus == errSecSuccess else {
             throw KeychainError.status("load private key", keyStatus)
+        }
+        guard let attrs = keyResult as? [CFString: Any], let keyRef = attrs[kSecValueRef],
+              CFGetTypeID(keyRef as CFTypeRef) == SecKeyGetTypeID()
+        else {
+            throw KeychainError.cf("load private key", "unexpected Keychain result")
         }
         let privateKey = keyRef as! SecKey // swiftlint:disable:this force_cast
         let tokenID = attrs[kSecAttrTokenID] as? String
         let backing: KeyBacking = tokenID == (kSecAttrTokenIDSecureEnclave as String) ? .secureEnclave : .softwareKeychain
+        let note = backing == .secureEnclave ? nil : UserDefaults.standard.string(forKey: noteDefaultsKey)
 
         let certQuery: [CFString: Any] = [
             kSecClass: kSecClassCertificate,
@@ -114,16 +133,19 @@ final class IdentityStore: @unchecked Sendable {
             kSecMatchLimit: kSecMatchLimitOne,
         ]
         var certResult: CFTypeRef?
-        let certStatus = SecItemCopyMatching(certQuery as CFDictionary, &certResult)
+        let certStatus = copyMatching(certQuery as CFDictionary, &certResult)
+        if certStatus == errSecItemNotFound {
+            // Key survives, certificate is gone: re-issue for the same key (pin unchanged).
+            return try bind(privateKey: privateKey, backing: backing, note: note)
+        }
         guard certStatus == errSecSuccess, let certDER = certResult as? Data else {
             throw KeychainError.status("load certificate", certStatus)
         }
         let spki = try Self.spkiDER(for: privateKey)
-        guard try CertificateSPKI.extract(fromCertificateDER: certDER) == spki else {
+        guard try CertificateSPKI.extractP256(fromCertificateDER: certDER) == spki else {
             throw KeychainError.cf("load", "stored certificate does not match stored key")
         }
         let identity = try Self.findIdentity(certificateDER: certDER, tag: tagData)
-        let note = backing == .secureEnclave ? nil : UserDefaults.standard.string(forKey: noteDefaultsKey)
         return DeviceIdentity(secIdentity: identity, certificateDER: certDER, spkiDER: spki, backing: backing, secureEnclaveNote: note)
     }
 

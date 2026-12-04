@@ -20,35 +20,49 @@ struct PinSet: Sendable {
     }
 }
 
-/// Result of inspecting a peer leaf certificate during the TLS handshake.
+/// Result of inspecting the peer's presented certificate chain during the TLS handshake.
 enum PeerVerdict: Sendable {
     case authorized(SPKIFingerprint)
     case unauthorized(SPKIFingerprint)
     case noCertificate
+    /// The peer presented more than the single self-signed leaf the profile allows.
+    case chainNotSingleLeaf(Int)
+    /// The leaf's SPKI is not the exact 91-byte uncompressed P-256 encoding.
+    case notP256SPKI(Int)
     case malformed(String)
 }
 
 /// TLS 1.3-only option builder for the Sidecarchy mTLS profile (WIRE-PROTOCOL.md §5.3).
 enum TLSProfile {
-    /// Evaluates the leaf of a peer chain purely by SPKI pin. Never calls `SecTrustEvaluate*`
-    /// and never looks at validity dates.
-    static func verdict(forLeafDER leaf: Data?, pins: PinSet) -> PeerVerdict {
-        guard let leaf else { return .noCertificate }
+    /// Evaluates the raw presented peer chain purely by SPKI pin.
+    ///
+    /// Profile: exactly one self-signed leaf (`chain.count == 1`), whose DER SPKI is exactly the
+    /// 91-byte P-256 form (`SPKI_P256_PREFIX || 04 || X || Y`). Only then is it hashed and compared
+    /// in constant time against the pins. Never calls `SecTrustEvaluate*` or
+    /// `SecTrustCopyCertificateChain`, and never looks at validity dates.
+    static func verdict(forChain chain: [Data], pins: PinSet) -> PeerVerdict {
+        guard !chain.isEmpty else { return .noCertificate }
+        guard chain.count == 1 else { return .chainNotSingleLeaf(chain.count) }
+        let spki: Data
         do {
-            let spki = try CertificateSPKI.extract(fromCertificateDER: leaf)
-            let fp = SPKIFingerprint(spkiDER: spki)
-            return pins.authorizes(fp) ? .authorized(fp) : .unauthorized(fp)
+            spki = try CertificateSPKI.extract(fromCertificateDER: chain[0])
         } catch {
             return .malformed("\(error)")
         }
+        guard SPKI.isP256(spki) else { return .notP256SPKI(spki.count) }
+        let fp = SPKIFingerprint(spkiDER: spki)
+        return pins.authorizes(fp) ? .authorized(fp) : .unauthorized(fp)
     }
 
-    static func leafDER(from trust: sec_trust_t) -> Data? {
-        let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
-        guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate], let leaf = chain.first else {
-            return nil
+    /// Raw DER of every certificate the peer presented, leaf first, read straight from the TLS
+    /// metadata (`sec_protocol_metadata_access_peer_certificate_chain`). This does not build or
+    /// evaluate a `SecTrust`, so no platform trust policy is consulted.
+    static func presentedChain(_ metadata: sec_protocol_metadata_t) -> [Data] {
+        var chain: [Data] = []
+        let available = sec_protocol_metadata_access_peer_certificate_chain(metadata) { cert in
+            chain.append(SecCertificateCopyData(sec_certificate_copy_ref(cert).takeRetainedValue()) as Data)
         }
-        return SecCertificateCopyData(leaf) as Data
+        return available ? chain : []
     }
 
     /// Builds TLS options.
@@ -86,8 +100,10 @@ enum TLSProfile {
         if requirePeerCertificate {
             sec_protocol_options_set_peer_authentication_required(sec, true)
         }
-        sec_protocol_options_set_verify_block(sec, { _, trust, complete in
-            complete(verify(verdict(forLeafDER: leafDER(from: trust), pins: pins)))
+        // The `sec_trust_t` argument is deliberately ignored: copying its chain could trigger
+        // platform trust evaluation. Only the raw presented certificates are inspected.
+        sec_protocol_options_set_verify_block(sec, { metadata, _, complete in
+            complete(verify(verdict(forChain: presentedChain(metadata), pins: pins)))
         }, verifyQueue)
         return tls
     }
@@ -98,7 +114,8 @@ enum TLSProfile {
         let tlsVersion: String
         let isTLS13: Bool
         let cipherSuite: String
-        let peerLeafDER: Data?
+        /// Raw presented peer chain, leaf first.
+        let peerChain: [Data]
     }
 
     static func handshakeFacts(of connection: NWConnection) -> HandshakeFacts? {
@@ -109,18 +126,12 @@ enum TLSProfile {
         let alpn = sec_protocol_metadata_get_negotiated_protocol(m).map { String(cString: $0) }
         let version = sec_protocol_metadata_get_negotiated_tls_protocol_version(m)
         let suite = sec_protocol_metadata_get_negotiated_tls_ciphersuite(m)
-        var leaf: Data?
-        _ = sec_protocol_metadata_access_peer_certificate_chain(m) { cert in
-            if leaf == nil {
-                leaf = SecCertificateCopyData(sec_certificate_copy_ref(cert).takeRetainedValue()) as Data
-            }
-        }
         return HandshakeFacts(
             alpn: alpn,
             tlsVersion: versionName(version),
             isTLS13: version == .TLSv13,
             cipherSuite: cipherName(suite),
-            peerLeafDER: leaf
+            peerChain: presentedChain(m)
         )
     }
 

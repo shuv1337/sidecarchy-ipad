@@ -5,6 +5,8 @@ enum RejectReason: String, Sendable {
     case pinMismatch = "client SPKI not pinned"
     case noClientCertificate = "no client certificate"
     case malformedCertificate = "malformed client certificate"
+    case chainNotSingleLeaf = "client chain is not a single self-signed leaf"
+    case notP256SPKI = "client SPKI is not the 91-byte P-256 profile"
     case alpnMissing = "ALPN missing"
     case alpnMismatch = "ALPN mismatch"
     case notTLS13 = "not TLS 1.3"

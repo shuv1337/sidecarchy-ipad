@@ -175,4 +175,13 @@ enum CertificateSPKI {
     static func extract(from certificate: SecCertificate) throws -> Data {
         try extract(fromCertificateDER: SecCertificateCopyData(certificate) as Data)
     }
+
+    /// Extracts the DER `SubjectPublicKeyInfo` and requires the exact Sidecarchy profile:
+    /// 91 bytes = 26-byte `SPKI_P256_PREFIX` + `0x04` uncompressed SEC1 point. Anything else
+    /// (other curves, RSA, compressed points, trailing bytes) throws `SPKI.Error.notP256SPKI`.
+    static func extractP256(fromCertificateDER der: Data) throws -> Data {
+        let spki = try extract(fromCertificateDER: der)
+        guard SPKI.isP256(spki) else { throw SPKI.Error.notP256SPKI }
+        return spki
+    }
 }

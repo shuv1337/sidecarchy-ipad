@@ -8,15 +8,24 @@ final class USBLoopbackListener: @unchecked Sendable {
     static let name = "USB loopback listener"
 
     let requestedPort: NWEndpoint.Port
-    private let hello: HelloMessage
+    /// The exact `hello` sent on every session (`pv` always stamped to `3`).
+    let streamingHello: HelloMessage
     private let events: TransportEventHandler
     private let queue = DispatchQueue(label: "dev.shuv.sidecarchy.usb-loopback")
+
+    // State below is confined to `queue`.
+    /// Bumped on every `start()`/`stop()`; callbacks from an older generation are discarded.
+    private var generation: UInt64 = 0
     private var listener: NWListener?
+    /// Accepted connections that have not reached `.ready` yet.
+    private var pending: [ObjectIdentifier: NWConnection] = [:]
     private var sessions: [ObjectIdentifier: StreamSession] = [:]
 
     init(port: NWEndpoint.Port = NWEndpoint.Port(rawValue: Wire.usbLoopbackPort)!, hello: HelloMessage, events: @escaping TransportEventHandler) {
         requestedPort = port
-        self.hello = hello
+        var stamped = hello
+        stamped.pv = UInt32(Wire.protocolVersion)
+        streamingHello = stamped
         self.events = events
     }
 
@@ -38,30 +47,54 @@ final class USBLoopbackListener: @unchecked Sendable {
         queue.sync { listener != nil }
     }
 
+    var trackedConnectionCount: Int {
+        queue.sync { pending.count + sessions.count }
+    }
+
     func start() throws {
-        let listener = try NWListener(using: Self.parameters(port: requestedPort))
-        // No `listener.service`: never advertised via Bonjour.
-        listener.stateUpdateHandler = { [weak self] state in
-            self?.handleListenerState(state)
+        try queue.sync {
+            stopLocked()
+            generation &+= 1
+            let gen = generation
+            let listener = try NWListener(using: Self.parameters(port: requestedPort))
+            // No `listener.service`: never advertised via Bonjour.
+            listener.stateUpdateHandler = { [weak self] state in
+                self?.handleListenerState(state, generation: gen)
+            }
+            listener.newConnectionHandler = { [weak self] connection in
+                self?.accept(connection, generation: gen)
+            }
+            self.listener = listener
+            listener.start(queue: queue)
         }
-        listener.newConnectionHandler = { [weak self] connection in
-            self?.accept(connection)
-        }
-        queue.sync { self.listener = listener }
-        listener.start(queue: queue)
     }
 
+    /// Stops listening and immediately cancels every pending and active connection.
     func stop() {
-        queue.sync {
-            listener?.cancel()
-            listener = nil
-            let active = Array(sessions.values)
-            sessions.removeAll()
-            for s in active { s.close("listener stopped") }
-        }
+        queue.sync { stopLocked() }
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    private func stopLocked() {
+        generation &+= 1
+        listener?.cancel()
+        listener = nil
+        let inFlight = Array(pending.values)
+        pending.removeAll()
+        for c in inFlight {
+            c.stateUpdateHandler = nil
+            c.forceCancel()
+        }
+        let active = Array(sessions.values)
+        sessions.removeAll()
+        for s in active { s.close("listener stopped") }
+    }
+
+    private func handleListenerState(_ state: NWListener.State, generation gen: UInt64) {
+        if case .cancelled = state {
+            events(.listenerStopped(name: Self.name))
+            return
+        }
+        guard gen == generation else { return }
         switch state {
         case .ready:
             events(.listenerReady(name: Self.name, port: listener?.port?.rawValue ?? requestedPort.rawValue))
@@ -72,34 +105,43 @@ final class USBLoopbackListener: @unchecked Sendable {
             } else {
                 detail = "\(error)"
             }
-            listener?.cancel()
-            listener = nil
+            stopLocked()
             events(.listenerFailed(name: Self.name, detail: detail))
-        case .cancelled:
-            events(.listenerStopped(name: Self.name))
         default:
             break
         }
     }
 
-    private func accept(_ connection: NWConnection) {
+    private func accept(_ connection: NWConnection, generation gen: UInt64) {
+        guard gen == generation, listener != nil else {
+            connection.forceCancel()
+            return
+        }
         let id = ObjectIdentifier(connection)
         let peer = connection.endpoint.shortDescription
+        pending[id] = connection
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection else { return }
             switch state {
             case .ready:
+                guard gen == self.generation, self.pending.removeValue(forKey: id) != nil else {
+                    connection.stateUpdateHandler = nil
+                    connection.forceCancel()
+                    return
+                }
                 self.events(.loopbackConnection(peer: peer))
                 let session = StreamSession(
-                    connection: connection, peer: peer, hello: self.hello, queue: self.queue, events: self.events,
+                    connection: connection, peer: peer, hello: self.streamingHello, queue: self.queue, events: self.events,
                     onClose: { [weak self] in self?.sessions[id] = nil }
                 )
                 self.sessions[id] = session
                 session.start()
-            case .failed(let error):
+            case .failed(let error), .waiting(let error):
+                self.pending[id] = nil
                 self.sessions[id]?.close("\(error)")
                 connection.cancel()
             case .cancelled:
+                self.pending[id] = nil
                 self.sessions[id]?.close("cancelled")
             default:
                 break

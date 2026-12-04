@@ -111,9 +111,9 @@ final class MTLSListenerTests: XCTestCase {
             if case .rejected(_, .pinMismatch, _) = $0 { return true } else { return false }
         }
         let c = connect(port: port, as: rogue, alpn: [Wire.alpnStreaming])
-        wait(for: [rejected, c.failedOrClosed], timeout: 10)
+        wait(for: [rejected, c.terminal], timeout: 10)
         XCTAssertTrue(recorder.accepted().isEmpty)
-        XCTAssertTrue(c.frames.isEmpty, "rejected client must never receive hello")
+        assertRejectedWithoutBytes(c)
     }
 
     func testEmptyPinSetFailsClosed() throws {
@@ -122,9 +122,9 @@ final class MTLSListenerTests: XCTestCase {
             if case .rejected(_, .noAuthorizedPins, _) = $0 { return true } else { return false }
         }
         let c = connect(port: port, as: sender, alpn: [Wire.alpnStreaming])
-        wait(for: [rejected, c.failedOrClosed], timeout: 10)
+        wait(for: [rejected, c.terminal], timeout: 10)
         XCTAssertTrue(recorder.accepted().isEmpty)
-        XCTAssertTrue(c.frames.isEmpty)
+        assertRejectedWithoutBytes(c)
     }
 
     func testMissingALPNRejected() throws {
@@ -133,9 +133,9 @@ final class MTLSListenerTests: XCTestCase {
             if case .rejected(_, .alpnMissing, _) = $0 { return true } else { return false }
         }
         let c = connect(port: port, as: sender, alpn: [])
-        wait(for: [rejected, c.failedOrClosed], timeout: 10)
+        wait(for: [rejected, c.terminal], timeout: 10)
         XCTAssertTrue(recorder.accepted().isEmpty)
-        XCTAssertTrue(c.frames.isEmpty, "server must close before sending hello")
+        assertRejectedWithoutBytes(c)
     }
 
     func testWrongALPNRejected() throws {
@@ -147,9 +147,9 @@ final class MTLSListenerTests: XCTestCase {
             return false
         }
         let c = connect(port: port, as: sender, alpn: ["sidecarchy-od/2"])
-        wait(for: [rejected, c.failedOrClosed], timeout: 10)
+        wait(for: [rejected, c.terminal], timeout: 10)
         XCTAssertTrue(recorder.accepted().isEmpty)
-        XCTAssertTrue(c.frames.isEmpty)
+        assertRejectedWithoutBytes(c)
     }
 
     func testClientWithoutCertificateRejected() throws {
@@ -165,9 +165,9 @@ final class MTLSListenerTests: XCTestCase {
         let c = TestClient(port: port, parameters: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
         client = c
         c.start()
-        wait(for: [rejected, c.failedOrClosed], timeout: 10)
+        wait(for: [rejected, c.terminal], timeout: 10)
         XCTAssertTrue(recorder.accepted().isEmpty)
-        XCTAssertTrue(c.frames.isEmpty)
+        assertRejectedWithoutBytes(c)
     }
 
     func testPlaintextClientRejected() throws {
@@ -180,8 +180,116 @@ final class MTLSListenerTests: XCTestCase {
         c.start()
         wait(for: [c.ready], timeout: 5)
         c.connection.send(content: Data("GET / HTTP/1.1\r\n\r\n".utf8), completion: .idempotent)
-        wait(for: [rejected], timeout: 10)
+        wait(for: [rejected, c.terminal], timeout: 10)
         XCTAssertTrue(recorder.accepted().isEmpty)
-        XCTAssertTrue(c.frames.isEmpty)
+        // A plaintext peer may receive at most a TLS alert record (content type 0x15), never a pv-3 frame.
+        let raw = c.rawBytes
+        XCTAssertTrue(raw.isEmpty || raw.first == 0x15, "unexpected bytes: \(Hex.encode(raw))")
+        XCTAssertNil(raw.range(of: Data("hello".utf8)))
+        XCTAssertTrue(c.frames.isEmpty || c.framingError != nil)
+    }
+
+    // MARK: Profile enforcement (single leaf, P-256 SPKI, TLS 1.3 only)
+
+    func testTLS12OnlyClientRejected() throws {
+        let port = try startListener(pins: [v.identities["sender"]!.fingerprint])
+        let rejected = recorder.expectation("TLS 1.2 rejected") {
+            if case .rejected(_, let reason, _) = $0 { return reason == .tlsFailure || reason == .notTLS13 }
+            return false
+        }
+        let c = TestClient(
+            tlsPort: port, localIdentity: sender.makeSecIdentity(), alpn: [Wire.alpnStreaming],
+            serverPin: v.identities["receiver"]!.fingerprint
+        ) { sec in
+            sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv12)
+            sec_protocol_options_set_max_tls_protocol_version(sec, .TLSv12)
+        }
+        client = c
+        c.start()
+        wait(for: [rejected, c.terminal], timeout: 10)
+        XCTAssertTrue(recorder.accepted().isEmpty)
+        assertRejectedWithoutBytes(c)
+        XCTAssertFalse(c.states.contains("ready"), "TLS 1.2 handshake must never complete: \(c.states)")
+        XCTAssertEqual(c.tlsRejection, errSSLPeerProtocolVersion, "server must answer a TLS 1.2-only ClientHello with protocol_version: \(c.states)")
+    }
+
+    func testMultiCertificateChainRejected() throws {
+        let port = try startListener(pins: [v.identities["sender"]!.fingerprint])
+        let rejected = recorder.expectation("chain rejected") {
+            if case .rejected(_, .chainNotSingleLeaf, _) = $0 { return true } else { return false }
+        }
+        // The pinned sender leaf, followed by an extra (unpinned) certificate.
+        let extra = try XCTUnwrap(SecCertificateCreateWithData(nil, v.identities["rogue"]!.certDER as CFData))
+        let leaf = try XCTUnwrap(SecCertificateCreateWithData(nil, v.identities["sender"]!.certDER as CFData))
+        let chained = sec_identity_create_with_certificates(sender.secIdentity, [leaf, extra] as CFArray)
+        let c = TestClient(tlsPort: port, localIdentity: chained, alpn: [Wire.alpnStreaming], serverPin: v.identities["receiver"]!.fingerprint)
+        client = c
+        c.start()
+        wait(for: [rejected, c.terminal], timeout: 10)
+        XCTAssertTrue(recorder.accepted().isEmpty, "a pinned leaf with extra chain certificates must not be accepted")
+        assertRejectedWithoutBytes(c)
+    }
+
+    func testNonP256ClientRejectedEvenIfItsHashIsPinned() throws {
+        let tag = "dev.shuv.sidecarchy.tests.p384.\(UUID().uuidString)"
+        defer { IdentityStore.deleteImported(tag: tag) }
+        let p384 = try OffProfileIdentity.p384(tag: tag)
+        // Pin the P-384 SPKI hash itself: the profile check must still refuse it before hashing matters.
+        let port = try startListener(pins: [SPKIFingerprint(spkiDER: p384.spkiDER), v.identities["sender"]!.fingerprint])
+        let rejected = recorder.expectation("non-P-256 rejected") {
+            if case .rejected(_, let reason, _) = $0 { return reason == .notP256SPKI || reason == .tlsFailure }
+            return false
+        }
+        let c = connect(port: port, as: p384, alpn: [Wire.alpnStreaming])
+        wait(for: [rejected, c.terminal], timeout: 10)
+        XCTAssertTrue(recorder.accepted().isEmpty)
+        XCTAssertTrue(recorder.rejections().contains(.notP256SPKI), "\(recorder.rejections())")
+        assertRejectedWithoutBytes(c)
+    }
+
+    // MARK: Wire values stamped by the listener
+
+    func testListenerStampsStreamingHello() throws {
+        let bogus = HelloMessage(pixelsWide: 10, pixelsHigh: 20, scale: 1.0, id: "not-the-receiver", pv: nil)
+        let config = MTLSListener.Configuration(port: .any, identity: receiver, authorizedSenderPins: [], hello: bogus, loopbackOnly: true)
+        let l = MTLSListener(configuration: config, events: recorder.handler)
+        XCTAssertEqual(MTLSListener.alpn, "sidecarchy-od/3")
+        XCTAssertEqual(l.streamingHello.id, v.identities["receiver"]!.derivedID)
+        XCTAssertEqual(l.streamingHello.pv, 3)
+        let json = try XCTUnwrap(ControlMessage(payload: l.streamingHello.jsonData()))
+        XCTAssertEqual(json.string("id"), v.identities["receiver"]!.derivedID)
+        XCTAssertEqual(json.int("pv"), 3)
+        XCTAssertNil(json.fields["cursorPort"])
+    }
+
+    // MARK: stop() invalidates in-flight accepts
+
+    func testStopCancelsPendingHandshake() throws {
+        let port = try startListener(pins: [v.identities["sender"]!.fingerprint])
+        let l = try XCTUnwrap(listener)
+        // A TCP peer that never sends a ClientHello stays mid-handshake on the server.
+        let c = TestClient(port: port, parameters: .tcp)
+        client = c
+        c.start()
+        wait(for: [c.ready], timeout: 5)
+        XCTAssertTrue(waitUntil { l.trackedConnectionCount == 1 }, "accepted connection must be tracked before .ready")
+        l.stop()
+        XCTAssertEqual(l.trackedConnectionCount, 0)
+        wait(for: [c.terminal], timeout: 10)
+        XCTAssertEqual(c.rawBytes.count, 0, "stopped listener must not send anything: \(Hex.encode(c.rawBytes))")
+        XCTAssertTrue(recorder.accepted().isEmpty)
+    }
+
+    func testStopClosesActiveSession() throws {
+        let port = try startListener(pins: [v.identities["sender"]!.fingerprint])
+        let l = try XCTUnwrap(listener)
+        let c = connect(port: port, as: sender, alpn: [Wire.alpnStreaming])
+        let hello = c.expectFrames(1)
+        wait(for: [c.ready, hello], timeout: 10)
+        XCTAssertEqual(l.trackedConnectionCount, 1)
+        l.stop()
+        XCTAssertEqual(l.trackedConnectionCount, 0)
+        wait(for: [c.terminal], timeout: 10)
+        XCTAssertEqual(c.frames.count, 1, "nothing after hello once stopped")
     }
 }

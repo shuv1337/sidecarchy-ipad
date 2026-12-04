@@ -137,26 +137,44 @@ final class EventRecorder: @unchecked Sendable {
 // MARK: Test clients
 
 /// Minimal pv-3 sender-side client used to exercise the listeners.
+///
+/// Records every raw application-layer byte received (after TLS decryption when TLS is used),
+/// any framing error, and reaches `terminal` only on `.failed`, `.cancelled`, a receive error,
+/// or EOF. `.waiting` is recorded but is never itself terminal; a `.waiting(.tls)` handshake
+/// refusal is recorded in `tlsRejection` and the client is then cancelled.
 final class TestClient: @unchecked Sendable {
     let connection: NWConnection
     private let queue = DispatchQueue(label: "dev.shuv.sidecarchy.tests.client")
     private let lock = NSLock()
     private var reader = FrameReader(maxLength: Framing.receiverToSenderMax)
     private var _frames: [Data] = []
+    private var _raw = Data()
+    private var _framingError: String?
+    private var _terminalReason: String?
+    private var _tlsRejection: OSStatus?
     private var _states: [String] = []
     private var frameWaiters: [(count: Int, expectation: XCTestExpectation)] = []
     let ready = XCTestExpectation(description: "client ready")
-    let failedOrClosed = XCTestExpectation(description: "client failed or closed")
+    /// Fulfilled on `.failed`, `.cancelled`, receive error, or EOF — never directly on `.waiting`.
+    let terminal = XCTestExpectation(description: "client reached a terminal state (failed/cancelled/EOF/error)")
 
     init(port: UInt16, parameters: NWParameters) {
         connection = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!, using: parameters)
-        failedOrClosed.assertForOverFulfill = false
+        terminal.assertForOverFulfill = false
         ready.assertForOverFulfill = false
     }
 
-    convenience init(tlsPort port: UInt16, identity: DeviceIdentity, alpn: [String], serverPin: SPKIFingerprint) {
+    /// TLS 1.3 client using the production profile. `configure` may adjust the security options
+    /// afterwards (e.g. to build a deliberately non-conforming peer).
+    convenience init(
+        tlsPort port: UInt16,
+        localIdentity: sec_identity_t?,
+        alpn: [String],
+        serverPin: SPKIFingerprint,
+        configure: ((sec_protocol_options_t) -> Void)? = nil
+    ) {
         let tls = TLSProfile.options(
-            identity: identity.makeSecIdentity(),
+            identity: localIdentity,
             alpn: alpn,
             requirePeerCertificate: false,
             verifyQueue: DispatchQueue(label: "dev.shuv.sidecarchy.tests.verify"),
@@ -166,12 +184,39 @@ final class TestClient: @unchecked Sendable {
             },
             pins: PinSet([serverPin])
         )
+        configure?(tls.securityProtocolOptions)
         self.init(port: port, parameters: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
+    }
+
+    convenience init(tlsPort port: UInt16, identity: DeviceIdentity, alpn: [String], serverPin: SPKIFingerprint) {
+        self.init(tlsPort: port, localIdentity: identity.makeSecIdentity(), alpn: alpn, serverPin: serverPin)
     }
 
     var frames: [Data] {
         lock.lock(); defer { lock.unlock() }
         return _frames
+    }
+
+    /// Every raw byte received before the terminal state.
+    var rawBytes: Data {
+        lock.lock(); defer { lock.unlock() }
+        return _raw
+    }
+
+    var framingError: String? {
+        lock.lock(); defer { lock.unlock() }
+        return _framingError
+    }
+
+    var terminalReason: String? {
+        lock.lock(); defer { lock.unlock() }
+        return _terminalReason
+    }
+
+    /// TLS-layer status that parked the client in `.waiting`, if its handshake was refused.
+    var tlsRejection: OSStatus? {
+        lock.lock(); defer { lock.unlock() }
+        return _tlsRejection
     }
 
     var states: [String] {
@@ -186,10 +231,18 @@ final class TestClient: @unchecked Sendable {
             case .ready:
                 ready.fulfill()
                 receive()
-            case .failed, .cancelled, .waiting:
-                failedOrClosed.fulfill()
+            case .failed(let error):
+                finish("failed: \(error)")
+            case .cancelled:
+                finish("cancelled")
+            case .waiting(.tls(let status)):
+                // Network.framework parks a refused TLS handshake in `.waiting` and would retry.
+                // A TLS-layer error is a definite rejection: record it, then cancel and let
+                // `.cancelled` be the terminal state. Other `.waiting` causes stay non-terminal.
+                lock.lock(); _tlsRejection = status; lock.unlock()
+                connection.cancel()
             default:
-                break
+                break // other .waiting / .preparing / .setup are not terminal
             }
         }
         connection.start(queue: queue)
@@ -214,11 +267,26 @@ final class TestClient: @unchecked Sendable {
 
     func cancel() { connection.cancel() }
 
+    private func finish(_ reason: String) {
+        lock.lock()
+        if _terminalReason == nil { _terminalReason = reason }
+        lock.unlock()
+        terminal.fulfill()
+    }
+
     private func receive() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, isComplete, error in
-            if let data {
+            if let data, !data.isEmpty {
                 lock.lock()
-                let new = (try? reader.push(data)) ?? []
+                _raw.append(data)
+                var new: [Data] = []
+                if _framingError == nil {
+                    do {
+                        new = try reader.push(data)
+                    } catch {
+                        _framingError = "\(error)"
+                    }
+                }
                 _frames.append(contentsOf: new)
                 let total = _frames.count
                 let done = frameWaiters.filter { $0.count <= total }
@@ -226,12 +294,70 @@ final class TestClient: @unchecked Sendable {
                 lock.unlock()
                 done.forEach { $0.expectation.fulfill() }
             }
-            if error != nil || isComplete {
-                failedOrClosed.fulfill()
+            if let error {
+                finish("receive error: \(error)")
+                return
+            }
+            if isComplete {
+                finish("EOF")
                 return
             }
             receive()
         }
+    }
+}
+
+/// Asserts a rejected client saw zero application bytes and no framing error before going terminal.
+func assertRejectedWithoutBytes(_ c: TestClient, file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertEqual(c.rawBytes.count, 0, "rejected client must receive 0 bytes before \(c.terminalReason ?? "?"), got \(Hex.encode(c.rawBytes))", file: file, line: line)
+    XCTAssertTrue(c.frames.isEmpty, "rejected client must never receive a frame", file: file, line: line)
+    XCTAssertNil(c.framingError, file: file, line: line)
+    XCTAssertNotNil(c.terminalReason, "client must reach a terminal state; states=\(c.states)", file: file, line: line)
+}
+
+/// Polls `condition` on the main run loop until true or `timeout`.
+func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+    }
+    return condition()
+}
+
+// MARK: Non-conforming identities
+
+enum OffProfileIdentity {
+    /// DER SPKI header for an uncompressed P-384 key (id-ecPublicKey, secp384r1).
+    static let p384Prefix: [UInt8] = [
+        0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+        0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+    ]
+
+    /// Generates a Keychain-resident P-384 key, wraps it in a self-signed certificate that
+    /// otherwise follows the Sidecarchy profile, and binds it as a `SecIdentity`.
+    static func p384(tag: String) throws -> DeviceIdentity {
+        let tagData = Data(tag.utf8)
+        IdentityStore.deleteImported(tag: tag)
+        var error: Unmanaged<CFError>?
+        let attrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits: 384,
+            kSecPrivateKeyAttrs: [
+                kSecAttrIsPermanent: true,
+                kSecAttrApplicationTag: tagData,
+                kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ] as [CFString: Any],
+        ]
+        guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error) else {
+            throw KeychainError.cf("P-384 key", "\(String(describing: error?.takeRetainedValue()))")
+        }
+        let point = try XCTUnwrap(SecKeyCopyExternalRepresentation(try XCTUnwrap(SecKeyCopyPublicKey(key)), nil) as Data?)
+        XCTAssertEqual(point.count, 97)
+        let spki = Data(p384Prefix) + point
+        let cert = try SelfSignedCertificate.build(spkiDER: spki, privateKey: key)
+        let identity = try IdentityStore.storeCertificateAndBind(certificateDER: cert, label: tag, keyTag: tagData)
+        return DeviceIdentity(secIdentity: identity, certificateDER: cert, spkiDER: spki, backing: .softwareKeychain, secureEnclaveNote: "test P-384")
     }
 }
 

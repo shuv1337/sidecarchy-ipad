@@ -62,6 +62,31 @@ final class USBLoopbackListenerTests: XCTestCase {
         XCTAssertEqual(msg.int("pv"), 3)
     }
 
+    func testStopClosesActiveSessionAndStampsPV() throws {
+        let recorder = EventRecorder()
+        let legacy = HelloMessage(pixelsWide: 1, pixelsHigh: 1, scale: 1.0, id: "x", pv: nil)
+        let l = USBLoopbackListener(port: .any, hello: legacy, events: recorder.handler)
+        listeners.append(l)
+        XCTAssertEqual(l.streamingHello.pv, 3)
+        let ready = recorder.expectation("ready") { if case .listenerReady = $0 { return true } else { return false } }
+        try l.start()
+        wait(for: [ready], timeout: 5)
+        let port = try XCTUnwrap(l.port)
+        let c = TestClient(port: port, parameters: .tcp)
+        clients.append(c)
+        c.start()
+        let frame = c.expectFrames(1)
+        wait(for: [c.ready, frame], timeout: 10)
+        XCTAssertEqual(ControlMessage(payload: c.frames[0])?.int("pv"), 3)
+        XCTAssertEqual(l.trackedConnectionCount, 1)
+        l.stop()
+        XCTAssertEqual(l.trackedConnectionCount, 0)
+        XCTAssertFalse(l.isListening)
+        wait(for: [c.terminal], timeout: 10)
+        XCTAssertEqual(c.frames.count, 1)
+        XCTAssertNil(c.framingError)
+    }
+
     func testPortInUseFailsClosed() throws {
         let first = EventRecorder()
         let (_, event) = try start(port: .any, recorder: first)

@@ -99,6 +99,45 @@ final class CertificateTests: XCTestCase {
         XCTAssertNotEqual(regenerated.spkiDER, created.spkiDER)
     }
 
+    /// A transient Keychain read error must surface, never delete or rotate the paired identity.
+    func testTransientKeychainErrorDoesNotRotateIdentity() throws {
+        let tag = "dev.shuv.sidecarchy.tests.identity.transient.\(UUID().uuidString)"
+        let store = IdentityStore(tag: tag)
+        defer { store.delete() }
+        let original = try store.loadOrCreate()
+
+        for transient in [errSecInteractionNotAllowed, errSecNotAvailable, errSecInternalError] {
+            let flaky = IdentityStore(tag: tag, copyMatching: { _, _ in transient })
+            XCTAssertThrowsError(try flaky.loadOrCreate()) { error in
+                guard case KeychainError.status(_, let status) = error else { return XCTFail("\(error)") }
+                XCTAssertEqual(status, transient)
+            }
+        }
+        // Certificate read failing transiently (key read succeeds) must not rotate either.
+        let certFlaky = IdentityStore(tag: tag, copyMatching: { query, result in
+            let q = query as NSDictionary
+            if (q[kSecClass] as? String) == (kSecClassCertificate as String) { return errSecInteractionNotAllowed }
+            return SecItemCopyMatching(query, result)
+        })
+        XCTAssertThrowsError(try certFlaky.loadOrCreate())
+
+        let reloaded = try store.loadOrCreate()
+        XCTAssertEqual(reloaded.spkiDER, original.spkiDER, "transient errors must never rotate the identity")
+    }
+
+    /// Key present but certificate missing: re-issue a certificate for the same key (pin unchanged).
+    func testMissingCertificateReissuedForSameKey() throws {
+        let tag = "dev.shuv.sidecarchy.tests.identity.reissue.\(UUID().uuidString)"
+        let store = IdentityStore(tag: tag)
+        defer { store.delete() }
+        let original = try store.loadOrCreate(preferSecureEnclave: false)
+        XCTAssertEqual(SecItemDelete([kSecClass: kSecClassCertificate, kSecAttrLabel: tag] as CFDictionary), errSecSuccess)
+        let reissued = try store.loadOrCreate(preferSecureEnclave: false)
+        XCTAssertEqual(reissued.spkiDER, original.spkiDER)
+        XCTAssertNotEqual(reissued.certificateDER, original.certificateDER, "new serial, same key")
+        XCTAssertEqual(try store.loadOrCreate().spkiDER, original.spkiDER)
+    }
+
     func testSoftwareFallbackWhenSecureEnclaveNotRequested() throws {
         let store = IdentityStore(tag: "dev.shuv.sidecarchy.tests.identity.sw.\(UUID().uuidString)")
         defer { store.delete() }
