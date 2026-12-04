@@ -26,3 +26,4 @@ Contributors and automated coding agents working on `shuv1337/sidecarchy-ipad`:
 | Date | Milestone | Basis | Notes |
 |---|---|---|---|
 | 2026-12-04 | Repository bootstrap & Phase 0 vectors | Owner-authored `WIRE-PROTOCOL.md` + Rev 3 architecture spec | Initial MIT repository, provenance policy, facts-only wire spec, and deterministic P-256 DER / SPKI / pairing tag / pv-3 framing vectors. |
+| 2026-12-04 | Phase 0 crypto & interop spike | `WIRE-PROTOCOL.md` §1–§5, §7 + `vectors/phase0-vectors.json` + Apple SDK docs (`Network`, `Security`, `CryptoKit`) | DER/X.509 builder, Keychain identity, TLS 1.3 mTLS listener, USB loopback listener, diagnostic UI, and XCTest suite written from the spec and vectors only. No third-party receiver source consulted; zero third-party packages. |
