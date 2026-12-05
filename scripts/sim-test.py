@@ -297,16 +297,19 @@ class LogSink:
             self.error = error
 
     def close(self):
-        if self.stream is None:
-            return
+        # Clearing the stream under the lock makes a late write from a still
+        # running reader thread a safe no-op instead of a race on a closed file.
         try:
             with self._lock:
-                self.stream.flush()
-                self.stream.close()
+                stream = self.stream
+                self.stream = None
+                if stream is None:
+                    return
+                stream.flush()
+                stream.close()
         except (OSError, ValueError) as error:
             if self.error is None:
                 self.error = error
-        self.stream = None
 
 
 class Cancellation:
@@ -619,24 +622,21 @@ def terminate(proc, pgid, steps, record):
     return used if record else None
 
 
-def drain_reader(reader, proc, done):
-    """Finish the reader before the log is closed; never wait on a grandchild.
+def drain_reader(reader, proc, done, eof=None):
+    """Finish the reader before the log is closed; never wait on a descendant.
 
-    Returns True when the reader is still alive afterwards, i.e. output may be
-    unread and the run cannot be trusted.
+    Returns True when the reader is still alive or stopped without reaching a
+    genuine EOF, i.e. output may be unread and the run cannot be trusted. Never
+    closes the pipe: a reader blocked behind a detached descendant holding
+    stdout would either block here or be woken before EOF, and we cannot tell.
     """
     if reader is None:
         return False
     if not done[0]:
         reader.join(timeout=READER_DRAIN_GRACE)
-    if reader.is_alive() and proc is not None and proc.stdout is not None:
-        say("reader still busy; closing the child pipe")
-        try:
-            proc.stdout.close()
-        except (OSError, ValueError):
-            pass
-        reader.join(timeout=READER_DRAIN_GRACE)
-    return reader.is_alive()
+    if reader.is_alive():
+        return True
+    return eof is not None and not eof.is_set()
 
 
 def shutdown_steps(outcome, args):
@@ -660,7 +660,7 @@ def shutdown_steps(outcome, args):
     ], record
 
 
-def stream_output(proc, state, log, reader_done, reader_error):
+def stream_output(proc, state, log, reader_done, reader_error, reader_eof=None):
     """Forward child output live while parsing it (reader thread)."""
     stream = proc.stdout
     mirror = True
@@ -671,6 +671,8 @@ def stream_output(proc, state, log, reader_done, reader_error):
             except (OSError, ValueError, RuntimeError):
                 break
             if not line:
+                if reader_eof is not None:
+                    reader_eof.set()  # genuine EOF, not an exception
                 break
 
             if mirror:
@@ -768,7 +770,7 @@ def supervise(proc, pgid, state, outcome, cancellation, log, args):
         time.sleep(POLL_INTERVAL)
 
 
-def cleanup(proc, pgid, reader, outcome, args, reader_done):
+def cleanup(proc, pgid, reader, outcome, args, reader_done, reader_eof):
     """Terminate whatever is left, reap the lead, sweep the group, drain."""
     if proc is None:
         return
@@ -781,7 +783,7 @@ def cleanup(proc, pgid, reader, outcome, args, reader_done):
         pass
     outcome.raw_exit = proc.returncode
     sweep_group(pgid, args.sigterm_grace)
-    if drain_reader(reader, proc, reader_done):
+    if drain_reader(reader, proc, reader_done, reader_eof):
         say("error: the output reader did not finish; unread output may matter")
         outcome.reader_timed_out = True
 
@@ -955,6 +957,7 @@ def main(argv=None):
     outcome = Outcome()
     cancellation = Cancellation()
     reader_done = [False]
+    reader_eof = threading.Event()
     reader_error = [None]
     proc = None
     pgid = None
@@ -1005,7 +1008,7 @@ def main(argv=None):
 
             reader = threading.Thread(
                 target=stream_output,
-                args=(proc, state, log, reader_done, reader_error),
+                args=(proc, state, log, reader_done, reader_error, reader_eof),
                 name="sim-test-reader",
                 daemon=True,
             )
@@ -1017,7 +1020,7 @@ def main(argv=None):
                 outcome.reason = "crash"
                 raise
             finally:
-                cleanup(proc, pgid, reader, outcome, args, reader_done)
+                cleanup(proc, pgid, reader, outcome, args, reader_done, reader_eof)
 
             # Shut the simulator down first, then consume any signal that
             # arrived while escalating or shrinking the run: an operator's

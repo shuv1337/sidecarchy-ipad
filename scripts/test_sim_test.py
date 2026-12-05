@@ -315,6 +315,23 @@ STUB_UNFINISHED_RUN = stub(
     """
 )
 
+STUB_DETACHED_HOLDS_STDOUT = stub(
+    """
+    emit(
+        "Test Suite 'All tests' passed at 2026-01-02 03:04:05.678.\\n"
+        "\\t Executed 3 tests, with 0 failures (0 unexpected) in 0.1 (0.1) seconds\\n"
+    )
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()  # escapes the runner's process group sweep
+        time.sleep(5)
+        os._exit(0)
+    note("detached %d" % pid)
+    note("leader %d" % os.getpid())
+    sys.exit(0)
+    """
+)
+
 
 class FailingWriter:
     """Stand-in for a log file that cannot be written (ENOSPC, EIO, ...)."""
@@ -566,6 +583,31 @@ class WatchdogTests(RunnerTestCase):
         self.assertIsNone(summary["signal_used"])
         self.assertEqual(self.signals_seen(), [])
         self.assertGreaterEqual(elapsed, 0.3)
+
+    def kill_pid(self, pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        wait_pid_gone(pid, timeout=5)
+
+    def test_detached_descendant_holding_stdout_fails_closed_fast(self):
+        started = time.monotonic()
+        completed = self.run_runner(
+            self.standard_args(), STUB_DETACHED_HOLDS_STDOUT, [self.receipt], timeout=30
+        )
+        elapsed = time.monotonic() - started
+
+        detached = self.receipt_pid("detached")
+        self.assertIsNotNone(detached, "the detached helper never started")
+        self.addCleanup(self.kill_pid, detached)
+
+        self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        summary = self.read_summary()
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertNotEqual(summary["exit_code"], 0)
+        self.assertLess(elapsed, 3, "a detached descendant must not stall the run")
+        self.assertIn("reader did not finish", completed.stdout)
 
     def test_grandchild_survivor_is_killed_and_nothing_outlives_the_run(self):
         started = time.monotonic()
