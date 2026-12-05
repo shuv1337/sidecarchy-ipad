@@ -71,6 +71,7 @@ final class RootViewController: UIViewController {
         if on {
             let vc = StreamingViewController(model: model)
             vc.setRenderingPaused(isRenderingPaused)
+            if idle.presentedViewController != nil { idle.dismiss(animated: false) }
             unembed(idle)
             embed(vc)
             streaming = vc

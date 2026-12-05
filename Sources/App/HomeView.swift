@@ -95,7 +95,9 @@ struct HomeView: View {
 
     private var computersSection: some View {
         Section("Paired Computers") {
-            if model.pairedSenders.isEmpty {
+            if model.pairedSendersUnavailable {
+                Button("Retry loading paired computers", action: model.loadIdentity)
+            } else if model.pairedSenders.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("No paired computers").font(.headline)
                     Text("USB-C works automatically. To use Wi-Fi, display a pairing QR code on your Linux computer and scan it here.")

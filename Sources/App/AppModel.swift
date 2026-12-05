@@ -22,6 +22,7 @@ final class AppModel {
     private(set) var wifiListeningPort: UInt16?
     private(set) var usbReady = false
     private(set) var pairedSenders: [PairedSender] = []
+    private(set) var pairedSendersUnavailable = false
     private(set) var log: [LogEntry] = []
     private(set) var snapshot: SessionSnapshot
     private(set) var preparingLocalNetwork = false
@@ -75,21 +76,26 @@ final class AppModel {
     func start() {
         guard !started else { return }
         started = true
-        pairedSenders = pairedStore.list()
         loadIdentity()
         if !controller.isUSBListening { startUSB() }
     }
 
     func loadIdentity() {
+        let reloaded = reloadPairedSenders()
         do {
             identity = try identityStore.loadOrCreate()
             identityUnavailable = false
             // If USB started while the Keychain was unavailable, update its ID once idle.
             if controller.isUSBListening, !controller.snapshot.isActive { startUSB() }
-            if wifiEnabled, !controller.isWiFiListening { startWiFi() }
         } catch {
             identityUnavailable = true
             append("This iPad’s identity could not be loaded from the Keychain.")
+        }
+        guard reloaded, wifiEnabled else { return }
+        if controller.isWiFiListening {
+            controller.updateWiFiPins(pairedSenders.map(\.spkiSHA256))
+        } else {
+            startWiFi()
         }
     }
 
@@ -140,7 +146,9 @@ final class AppModel {
     func unpair(_ sender: PairedSender) {
         do {
             guard let removed = try pairedStore.remove(senderID: sender.senderID) else { return }
-            pairedSenders = pairedStore.list()
+            if !reloadPairedSenders() {
+                pairedSenders.removeAll { $0.senderID == removed.senderID }
+            }
             controller.updateWiFiPins(pairedSenders.map(\.spkiSHA256), revoking: removed.spkiSHA256)
             append("Computer unpaired (\(removed.spkiSHA256.short)).")
         } catch {
@@ -162,15 +170,36 @@ final class AppModel {
 
     func sceneWillResignActive() { controller.sceneWillResignActive() }
 
+    func sceneDidEnterBackground(flushed: @escaping @Sendable () -> Void) {
+        endPairing()
+        controller.sceneDidEnterBackground(flushed: flushed)
+    }
+
     private var isRunningTests: Bool { ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil }
 
     private func didPair(_ sender: PairedSender) {
         let isFirstPairing = !defaults.bool(forKey: Self.hasPairedKey) && pairedSenders.isEmpty
-        pairedSenders = pairedStore.list()
+        if !reloadPairedSenders() {
+            pairedSenders.removeAll { $0.senderID == sender.senderID }
+            pairedSenders.append(sender)
+            pairedSenders.sort(by: PairedSender.newestFirst)
+        }
         defaults.set(true, forKey: Self.hasPairedKey)
         controller.updateWiFiPins(pairedSenders.map(\.spkiSHA256))
         if isFirstPairing { setWiFiEnabled(true) }
         append("Computer paired (\(sender.spkiSHA256.short)).")
+    }
+
+    private func reloadPairedSenders() -> Bool {
+        do {
+            pairedSenders = try pairedStore.loadAll()
+            pairedSendersUnavailable = false
+            return true
+        } catch {
+            pairedSendersUnavailable = true
+            append("Paired computers could not be reloaded from the Keychain.")
+            return false
+        }
     }
 
     private func startUSB() {
@@ -195,7 +224,10 @@ final class AppModel {
     private func apply(_ snap: SessionSnapshot) {
         let oldPhase = snapshot.phase
         snapshot = snap
-        if snap.phase == .streaming && oldPhase != .streaming { statusExpanded = true }
+        if snap.phase == .streaming {
+            if isPairingPresented || pairing.isListening { endPairing() }
+            if oldPhase != .streaming { statusExpanded = true }
+        }
         if snap.phase != oldPhase { onPhaseChange?(snap.phase) }
     }
 

@@ -8,6 +8,10 @@ struct PairedSender: Equatable, Identifiable, Sendable {
     let pairedAt: Date
 
     var id: String { senderID }
+
+    static func newestFirst(_ lhs: Self, _ rhs: Self) -> Bool {
+        (lhs.pairedAt, lhs.senderID) > (rhs.pairedAt, rhs.senderID)
+    }
 }
 
 /// One device-local Keychain item per sender. The account is the sender ID.
@@ -32,40 +36,47 @@ struct PairedSendersStore: Sendable {
     // Serialize read/check/write even when different store values share a service.
     private static let lock = NSLock()
     let service: String
+    private let copyMatching: IdentityStore.CopyMatching
 
-    init(service: String = "dev.shuv.sidecarchy.paired-senders") {
+    init(
+        service: String = "dev.shuv.sidecarchy.paired-senders",
+        copyMatching: @escaping IdentityStore.CopyMatching = { SecItemCopyMatching($0, $1) }
+    ) {
         self.service = service
+        self.copyMatching = copyMatching
     }
 
-    func list() -> [PairedSender] {
+    func loadAll() throws -> [PairedSender] {
         var query = itemQuery()
         query[kSecMatchLimit] = kSecMatchLimitAll
         query[kSecReturnAttributes] = true
         query[kSecReturnData] = true
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let rows = result as? [[String: Any]] else { return [] }
-        return rows.compactMap { row in
+        let status = copyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess else { throw KeychainError.status("read paired computers", status) }
+        guard let rows = result as? [[String: Any]], !rows.isEmpty else { throw StoreError.invalidRecord }
+        return try rows.map { row in
             guard let id = row[kSecAttrAccount as String] as? String,
-                  let data = row[kSecValueData as String] as? Data else { return nil }
-            return try? decode(data, id: id)
-        }.sorted { ($0.pairedAt, $0.senderID) > ($1.pairedAt, $1.senderID) }
+                  let data = row[kSecValueData as String] as? Data else { throw StoreError.invalidRecord }
+            return try decode(data, id: id)
+        }.sorted(by: PairedSender.newestFirst)
     }
 
-    func find(senderID: String) -> PairedSender? { try? read(senderID) }
+    func find(senderID: String) throws -> PairedSender? { try read(senderID) }
 
-    func find(fingerprint: SPKIFingerprint) -> PairedSender? {
-        list().first { $0.spkiSHA256 == fingerprint }
+    func find(fingerprint: SPKIFingerprint) throws -> PairedSender? {
+        try loadAll().first { $0.spkiSHA256 == fingerprint }
     }
 
-    func checkPinConflict(senderID: String, fingerprint: SPKIFingerprint) -> Bool {
-        if let sender = find(senderID: senderID) { return sender.spkiSHA256 != fingerprint }
+    func checkPinConflict(senderID: String, fingerprint: SPKIFingerprint) throws -> Bool {
+        if let sender = try read(senderID) { return sender.spkiSHA256 != fingerprint }
         return false
     }
 
     /// Pairing preflight also propagates a failed Keychain read before any commit goes out.
     func validatePin(senderID: String, fingerprint: SPKIFingerprint) throws {
-        if let sender = try read(senderID), sender.spkiSHA256 != fingerprint {
+        if try checkPinConflict(senderID: senderID, fingerprint: fingerprint) {
             throw StoreError.pinConflict
         }
     }
@@ -104,7 +115,7 @@ struct PairedSendersStore: Sendable {
         var query = itemQuery(senderID)
         query[kSecReturnData] = true
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = copyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else { throw KeychainError.status("read paired computer", status) }
         guard let data = result as? Data else { throw StoreError.invalidRecord }

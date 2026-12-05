@@ -51,7 +51,7 @@ final class PairingService {
     @ObservationIgnored var onPaired: ((PairedSender) -> Void)?
     @ObservationIgnored private var uri: PairingURI?
     @ObservationIgnored private var generation: UInt64 = 0
-    private var listener: NWListener?
+    @ObservationIgnored private var listener: NWListener?
     @ObservationIgnored private var pending: [ObjectIdentifier: NWConnection] = [:]
     @ObservationIgnored private var selected: NWConnection?
     @ObservationIgnored private var reader = FrameReader(maxLength: Framing.pairingMax)
@@ -61,6 +61,13 @@ final class PairingService {
     init(store: PairedSendersStore, configuration: Configuration = Configuration()) {
         self.store = store
         self.configuration = configuration
+    }
+
+    deinit {
+        timer?.cancel()
+        listener?.cancel()
+        selected?.forceCancel()
+        for connection in pending.values { connection.forceCancel() }
     }
 
     static func service(name: String, tag: String) -> NWListener.Service {
@@ -164,13 +171,11 @@ final class PairingService {
         let now = DispatchTime.now().uptimeNanoseconds
         let end = deadline.uptimeNanoseconds
         secondsRemaining = Int(((Double(end) - Double(now)) / 1e9).rounded(.up))
-        guard let port, let uri else { return }
+        guard selected == nil, let port, let uri else { return }
         localEndpoints = NetworkInterfaces.manualEndpoints(port: port)
-        if selected == nil {
-            state = .waitingForComputer(ephemeralPort: port, localEndpoints: localEndpoints, iPadName: name,
-                                        iPadShortFingerprint: identity.fingerprint.short,
-                                        senderShortFingerprint: uri.sfp.short, secondsRemaining: secondsRemaining)
-        }
+        state = .waitingForComputer(ephemeralPort: port, localEndpoints: localEndpoints, iPadName: name,
+                                    iPadShortFingerprint: identity.fingerprint.short,
+                                    senderShortFingerprint: uri.sfp.short, secondsRemaining: secondsRemaining)
     }
 
     private func checkDeadline() -> Bool {
@@ -221,6 +226,7 @@ final class PairingService {
             return
         }
         selected = connection
+        listener?.service = nil
         connection.stateUpdateHandler = nil
         for extra in Array(pending.values) { drop(extra) }
         let commit = Commit(tok: token, receiver_id: identity.deviceID, name: name, stream_port: streamingPort)

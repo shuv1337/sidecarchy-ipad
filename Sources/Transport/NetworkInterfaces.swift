@@ -36,7 +36,7 @@ enum NetworkInterfaces {
                   let sa = entry.pointee.ifa_addr, sa.pointee.sa_family == UInt8(family)
             else { continue }
             let name = cString(entry.pointee.ifa_name)
-            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             // The Darwin socket address carries the address length and family.
             guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &buffer, socklen_t(buffer.count),
                               nil, 0, NI_NUMERICHOST) == 0 else { continue }

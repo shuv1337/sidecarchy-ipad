@@ -4,8 +4,11 @@ import VisionKit
 
 struct QRScannerSheet: View {
     let model: AppModel
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var submitted = false
     @State private var scannerAvailable = false
+    @State private var cameraAccessDenied = false
     @State private var pasteEmpty = false
 
     var body: some View {
@@ -48,6 +51,11 @@ struct QRScannerSheet: View {
                 BarcodeScanner(onCode: submit, onUnavailable: { scannerAvailable = false })
                     .frame(maxHeight: .infinity)
                     .accessibilityLabel("Pairing QR code camera")
+            } else if cameraAccessDenied {
+                ContentUnavailableView(
+                    "Camera access is off", systemImage: "camera.fill",
+                    description: Text("Allow camera access in Settings to scan a code, or paste the pairing URI from your Linux computer.")
+                )
             } else {
                 ContentUnavailableView(
                     "Scan or paste a pairing code", systemImage: "qrcode",
@@ -60,6 +68,12 @@ struct QRScannerSheet: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
+                }
+                if cameraAccessDenied {
+                    Button("Open Settings", systemImage: "gear") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
+                    .buttonStyle(.bordered)
                 }
                 Button("Paste Pairing URI", systemImage: "clipboard") {
                     if let text = UIPasteboard.general.string, !text.isEmpty { submit(text) }
@@ -74,15 +88,17 @@ struct QRScannerSheet: View {
             .padding()
             .background(.regularMaterial)
         }
-        .task {
-            guard DataScannerViewController.isSupported else { return }
-            let authorized: Bool
-            switch AVCaptureDevice.authorizationStatus(for: .video) {
-            case .authorized: authorized = true
-            case .notDetermined: authorized = await AVCaptureDevice.requestAccess(for: .video)
-            default: authorized = false
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            if DataScannerViewController.isSupported,
+               AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+                _ = await AVCaptureDevice.requestAccess(for: .video)
             }
-            if !Task.isCancelled { scannerAvailable = authorized && DataScannerViewController.isAvailable }
+            guard !Task.isCancelled else { return }
+            let status = AVCaptureDevice.authorizationStatus(for: .video)
+            cameraAccessDenied = status == .denied || status == .restricted
+            scannerAvailable = status == .authorized && DataScannerViewController.isSupported
+                && DataScannerViewController.isAvailable
         }
     }
 
@@ -113,7 +129,6 @@ struct QRScannerSheet: View {
                     Text("Check that the fingerprints match, then confirm on the Linux pairing screen.")
                 }
                 verification(iPadPin: iPadPin, senderPin: senderPin)
-                endpoints
             case .paired(let sender):
                 Section {
                     Label("Paired!", systemImage: "checkmark.circle.fill").foregroundStyle(.green)

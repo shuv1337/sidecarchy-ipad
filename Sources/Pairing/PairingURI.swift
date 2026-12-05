@@ -57,7 +57,8 @@ enum PairingNames {
         var result = ""
         var byteCount = 0
         // Bonjour service instance names are limited to 63 UTF-8 bytes.
-        for character in clean(value) {
+        // Linux discovery rejects service names containing the Unicode replacement character.
+        for character in clean(value.replacingOccurrences(of: "\u{FFFD}", with: "")) {
             byteCount += character.utf8.count
             guard byteCount <= 63 else { break }
             result.append(character)

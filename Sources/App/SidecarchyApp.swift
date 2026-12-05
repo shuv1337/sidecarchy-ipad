@@ -56,9 +56,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         // unscheduled) once the app is in the background.
         root?.setRenderingPaused(true)
         guard let model else { return }
-        model.endPairing()
         let task = backgroundTasks.begin(name: "Sidecarchy sleeping flush")
-        model.controller.sceneDidEnterBackground { [weak self] in
+        model.sceneDidEnterBackground { [weak self] in
             DispatchQueue.main.async { self?.backgroundTasks.end(task) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundFlushTimeout) { [weak self] in

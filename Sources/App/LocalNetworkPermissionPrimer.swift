@@ -6,6 +6,8 @@ import Network
 final class LocalNetworkPermissionPrimer {
     private var browser: NWBrowser?
 
+    deinit { browser?.cancel() }
+
     func start(ready: @escaping @MainActor () -> Void) {
         stop()
         let browser = NWBrowser(for: .bonjour(type: PairingService.serviceType, domain: "local."), using: .tcp)

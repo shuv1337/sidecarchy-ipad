@@ -36,7 +36,7 @@ final class PairingServiceTests: XCTestCase {
         XCTAssertEqual(commit.string("name"), "Studio iPad")
         XCTAssertEqual(commit.int("stream_port"), 39443)
         XCTAssertEqual(app.pairing.state, .awaitingConfirmation(iPadShortFingerprint: iPadPin, senderShortFingerprint: senderPin))
-        XCTAssertTrue(fixture.store.list().isEmpty)
+        XCTAssertTrue(try fixture.store.loadAll().isEmpty)
 
         // Once a candidate is selected, the socket is closed before a second TLS handshake.
         let extra = TestClient(port: port, parameters: .tcp)
@@ -52,7 +52,7 @@ final class PairingServiceTests: XCTestCase {
         guard case .paired(let paired) = app.pairing.state else { return XCTFail("Expected paired state") }
         XCTAssertEqual(paired.displayName, "Studio Linux")
         XCTAssertEqual(paired.spkiSHA256, fixture.senderVector.fingerprint)
-        XCTAssertEqual(fixture.store.list(), [paired])
+        XCTAssertEqual(try fixture.store.loadAll(), [paired])
         XCTAssertEqual(app.pairedSenders, [paired])
         XCTAssertFalse(app.pairing.isListening)
         XCTAssertNil(app.pairing.port)
@@ -77,7 +77,7 @@ final class PairingServiceTests: XCTestCase {
         XCTAssertEqual(service.state, .failed(PairingService.pinConflictMessage))
         XCTAssertFalse(service.isListening)
         XCTAssertNil(service.port)
-        XCTAssertEqual(fixture.store.list(), [existing])
+        XCTAssertEqual(try fixture.store.loadAll(), [existing])
     }
 
     func testWrongSPKIIsRejectedBeforeCommit() throws {
@@ -92,7 +92,7 @@ final class PairingServiceTests: XCTestCase {
         wait(for: [client.terminal], timeout: 5)
         assertRejectedWithoutBytes(client)
         XCTAssertTrue(service.isListening, "a rejected handshake must not consume the ceremony")
-        XCTAssertTrue(fixture.store.list().isEmpty)
+        XCTAssertTrue(try fixture.store.loadAll().isEmpty)
     }
 
     func testStreamingALPNIsRejectedBeforeCommit() throws {
@@ -107,7 +107,7 @@ final class PairingServiceTests: XCTestCase {
         wait(for: [client.terminal], timeout: 5)
         assertRejectedWithoutBytes(client)
         XCTAssertTrue(service.isListening)
-        XCTAssertTrue(fixture.store.list().isEmpty)
+        XCTAssertTrue(try fixture.store.loadAll().isEmpty)
     }
 
     func testMismatchedAckSenderIDIsRejectedWithoutPersisting() throws {
@@ -123,7 +123,7 @@ final class PairingServiceTests: XCTestCase {
         try fixture.ack(to: client, senderID: "different")
         wait(for: [client.terminal], timeout: 5)
         guard case .failed = service.state else { return XCTFail("Expected acknowledgment failure") }
-        XCTAssertTrue(fixture.store.list().isEmpty)
+        XCTAssertTrue(try fixture.store.loadAll().isEmpty)
         XCTAssertFalse(service.isListening)
     }
 
@@ -141,7 +141,7 @@ final class PairingServiceTests: XCTestCase {
         wait(for: [client.terminal], timeout: 5)
         guard case .failed = service.state else { return XCTFail("Expected oversized acknowledgment failure") }
         XCTAssertFalse(service.isListening)
-        XCTAssertTrue(fixture.store.list().isEmpty)
+        XCTAssertTrue(try fixture.store.loadAll().isEmpty)
     }
 
     func testCancelClosesSelectedPeerAndListener() throws {
@@ -158,7 +158,7 @@ final class PairingServiceTests: XCTestCase {
         XCTAssertEqual(service.state, .scanning)
         XCTAssertFalse(service.isListening)
         XCTAssertNil(service.port)
-        XCTAssertTrue(fixture.store.list().isEmpty)
+        XCTAssertTrue(try fixture.store.loadAll().isEmpty)
     }
 
     func testTimeoutClosesListenerAndPeerAwaitingUserConfirmation() throws {
@@ -176,7 +176,7 @@ final class PairingServiceTests: XCTestCase {
         XCTAssertTrue(message.contains("expired"))
         XCTAssertFalse(service.isListening)
         XCTAssertNil(service.port)
-        XCTAssertTrue(fixture.store.list().isEmpty)
+        XCTAssertTrue(try fixture.store.loadAll().isEmpty)
     }
 
     func testHandshakeLimitRejectsFifthSocketAndExpiresSilentOnes() throws {
@@ -256,14 +256,14 @@ struct PairingFixture {
         PairingService(store: store, configuration: .init(timeout: timeout, loopbackOnly: true))
     }
 
-    func app(streamingPort: UInt16 = 0) -> AppModel {
+    func app(streamingPort: UInt16 = 0, pairedStore: PairedSendersStore? = nil) -> AppModel {
         var config = DisplaySessionController.Configuration()
         config.usbPort = .any
         config.wifiPort = NWEndpoint.Port(rawValue: streamingPort)!
         config.wifiLoopbackOnly = true
         config.watchdogTimeout = nil
         return AppModel(defaults: defaults, identityStore: IdentityStore(tag: "\(serviceName).receiver"),
-                        pairedStore: store, configuration: config, pairingConfiguration: .init(loopbackOnly: true))
+                        pairedStore: pairedStore ?? store, configuration: config, pairingConfiguration: .init(loopbackOnly: true))
     }
 
     func client(port: UInt16, receiver: DeviceIdentity, alpn: String = Wire.alpnPairing, rogue: Bool = false) throws -> TestClient {
@@ -283,7 +283,7 @@ struct PairingFixture {
 
     func cleanUp() {
         for tag in ["receiver", "sender", "rogue"] { IdentityStore.deleteImported(tag: "\(serviceName).\(tag)") }
-        for sender in store.list() { _ = try? store.remove(senderID: sender.senderID) }
+        for sender in (try? store.loadAll()) ?? [] { _ = try? store.remove(senderID: sender.senderID) }
         defaults.removePersistentDomain(forName: serviceName)
     }
 }
