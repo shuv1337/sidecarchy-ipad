@@ -288,6 +288,33 @@ STUB_LOG_ERROR_HANG = stub(
     """
 )
 
+STUB_PASS_THEN_QUIET = stub(
+    """
+    emit(PASSED)
+    note("ready")
+    time.sleep(60)
+    """
+)
+
+STUB_SECOND_RUN_SELECTED = stub(
+    """
+    emit(PASSED)
+    emit("Test Suite 'Selected tests' started at 2026-01-02 03:05:00.000.\\n")
+    time.sleep(0.6)
+    emit(
+        "Test Suite 'Selected tests' failed at 2026-01-02 03:05:01.000.\\n"
+        "\\t Executed 3 tests, with 1 failure (0 unexpected) in 0.1 (0.1) seconds\\n"
+    )
+    """
+)
+
+STUB_UNFINISHED_RUN = stub(
+    """
+    emit(PASSED)
+    emit("Test Suite 'All tests' started at 2026-01-02 03:05:00.000.\\n")
+    """
+)
+
 
 class FailingWriter:
     """Stand-in for a log file that cannot be written (ENOSPC, EIO, ...)."""
@@ -584,6 +611,31 @@ class SummaryScanningTests(RunnerTestCase):
         self.assertFalse(summary["terminated_after_summary"])
         self.assertIn("restarting the 2.50s post-summary grace", completed.stdout)
 
+    def test_open_second_run_is_not_killed_before_its_summary(self):
+        started = time.monotonic()
+        completed = self.run_runner(self.standard_args(), STUB_SECOND_RUN_SELECTED, [self.receipt])
+        elapsed = time.monotonic() - started
+
+        # The second suite sleeps well past the 0.2s grace; only a disarmed
+        # watchdog lets it reach its failing summary.
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        summary = self.read_summary()
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["executed"], 184)
+        self.assertEqual(summary["failed"], 1)
+        self.assertFalse(summary["terminated_after_summary"])
+        self.assertIn("watchdog disarmed", completed.stdout)
+        self.assertGreaterEqual(elapsed, 0.6)
+
+    def test_run_started_but_never_summarised_fails_closed(self):
+        completed = self.run_runner(self.standard_args(), STUB_UNFINISHED_RUN, [self.receipt])
+
+        self.assertNotEqual(completed.returncode, 0)
+        summary = self.read_summary()
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertNotEqual(summary["exit_code"], 0)
+        self.assertEqual(self.signals_seen(), [])
+
     def test_non_adjacent_counts_line_is_rejected(self):
         completed = self.run_runner(self.standard_args(), STUB_NON_ADJACENT, [self.receipt])
 
@@ -634,6 +686,44 @@ class CancellationTests(RunnerTestCase):
         self.assertIn("cancelled by SIGTERM", self.last_line(output))
         self.assertTrue(self.last_line(output).endswith("exit 143"), self.last_line(output))
         self.assertIn("SIGTERM", self.signals_seen())
+
+
+    def test_external_sigterm_after_the_watchdog_sigint_wins(self):
+        args = [
+            "--summary-grace",
+            "0.2",
+            "--sigint-grace",
+            "20",
+            "--sigterm-grace",
+            "0.5",
+            "--summary-json",
+            self.summary_path,
+        ]
+        process = subprocess.Popen(
+            self.runner_argv(args, STUB_HANG_IGNORES_SIGINT, [self.receipt]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and "SIGINT" not in self.signals_seen():
+                time.sleep(0.02)
+            self.assertIn("SIGINT", self.signals_seen(), "the watchdog never fired")
+            process.send_signal(signal.SIGTERM)
+            output, _ = process.communicate(timeout=60)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+        self.assertEqual(process.returncode, 143, output)
+        summary = self.read_summary()
+        self.assertEqual(summary["exit_code"], 143)
+        self.assertEqual(summary["cancelled_by_signal"], "SIGTERM")
+        self.assertFalse(summary["terminated_after_summary"])
+        self.assertIsNone(summary["signal_used"])
+        self.assertTrue(self.last_line(output).endswith("exit 143"), self.last_line(output))
 
 
 class FailureTests(RunnerTestCase):
@@ -814,7 +904,81 @@ class LoggingTests(RunnerTestCase):
         self.assertIsNotNone(child, "the stub never started")
         self.assertTrue(wait_pid_gone(child), "child outlived a log write failure")
         self.assertEqual(read_json(self.summary_path)["exit_code"], code)
+        self.assertFalse(
+            read_json(self.summary_path)["terminated_after_summary"],
+            "a log failure is not a post-summary watchdog intervention",
+        )
         self.assertIn("log error", self.last_line(output))
+
+    def test_reader_drain_timeout_fails_closed(self):
+        module = load_runner_module()
+        original = module.drain_reader
+        module.drain_reader = lambda *args, **kwargs: True
+        buffer = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buffer):
+                code = module.main(
+                    [
+                        "--summary-json",
+                        self.summary_path,
+                        "--cmd",
+                        sys.executable,
+                        "-c",
+                        STUB_CLEAN_PASS,
+                        self.receipt,
+                    ]
+                )
+        finally:
+            module.drain_reader = original
+
+        self.assertNotEqual(code, 0)
+        summary = read_json(self.summary_path)
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertEqual(summary["exit_code"], code)
+        self.assertIn("reader did not finish", buffer.getvalue())
+
+    def test_unusable_log_path_still_publishes_incomplete_json(self):
+        with open(self.summary_path, "w", encoding="utf-8") as handle:
+            json.dump({"status": "passed", "executed": 181, "failed": 0}, handle)
+
+        completed = self.run_runner(
+            [
+                "--udid",
+                "00000000-0000-0000-0000-000000000000",
+                "--summary-json",
+                self.summary_path,
+                "--log",
+                self.tempdir.name,
+            ]
+        )
+
+        self.assertEqual(completed.returncode, 2, completed.stderr)
+        self.assertEqual(read_json(self.summary_path)["status"], "incomplete")
+
+    def test_closed_stdout_pipe_still_exits_zero(self):
+        process = subprocess.Popen(
+            self.runner_argv(self.standard_args(), STUB_PASS_THEN_QUIET, [self.receipt]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and "ready" not in self.receipt_lines():
+                time.sleep(0.02)
+            self.assertIn("ready", self.receipt_lines())
+            time.sleep(0.3)
+            process.stdout.close()
+            code = process.wait(timeout=60)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+        self.assertEqual(code, 0, "a closed stdout must not change the verdict")
+        summary = read_json(self.summary_path)
+        self.assertEqual(summary["exit_code"], 0)
+        self.assertEqual(summary["status"], "passed")
 
 
 class ParserTests(unittest.TestCase):
@@ -967,6 +1131,29 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(state.verdict()["executed"], 181)
         self.assertTrue(done[0])
         self.assertIsNone(error[0])
+
+    def test_drain_reader_reports_a_stuck_reader(self):
+        module = self.module
+        stop = __import__("threading").Event()
+
+        class FakeStream:
+            def close(self):
+                pass
+
+        class FakeProcess:
+            stdout = FakeStream()
+
+        def spin():
+            stop.wait(30)
+
+        thread = __import__("threading").Thread(target=spin, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(module.drain_reader(thread, FakeProcess(), [False]))
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
 
     def test_log_sink_records_the_first_error_once(self):
         module = self.module

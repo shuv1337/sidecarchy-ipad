@@ -74,7 +74,7 @@ SUITE_HEADER_RE = re.compile(
 )
 
 #: ``Test Suite 'MTLSListenerTests' started at 2026-01-02 03:04:05.000.``
-SUITE_STARTED_RE = re.compile(r"^\s*Test Suite '[^']*' started at \S")
+SUITE_STARTED_RE = re.compile(r"^\s*Test Suite '(?P<suite>[^']*)' started at \S")
 
 #: ``   Executed 181 tests, with 2 tests skipped and 0 failures (0 unexpected) in 12.3 (12.4) seconds``
 SUMMARY_COUNT_RE = re.compile(
@@ -140,6 +140,7 @@ class SummaryParser:
         self._skipped_cases = 0
         self._generation = 0
         self._rejected_headers = 0
+        self._open_run = False
 
     # -- reader side -----------------------------------------------------
 
@@ -170,13 +171,19 @@ class SummaryParser:
                 return False
 
             started = SUITE_STARTED_RE.match(text)
-            if started and self._blocks:
-                self._generation += 1
+            if started:
+                # A suite is running: no summary of a *finished* run to act on.
+                # A later `Test Suite 'X' started` also restarts the grace.
+                if started.group("suite") in TOP_LEVEL_SUITES or self._blocks:
+                    self._open_run = True
+                if started.group("suite") not in TOP_LEVEL_SUITES and self._blocks:
+                    self._generation += 1
             return False
 
     def _complete(self, match):
         suite, status = self._pending
         self._pending = None
+        self._open_run = False
         skipped = match.group("skipped")
         self._blocks.append(
             SuiteBlock(
@@ -207,12 +214,18 @@ class SummaryParser:
         with self._lock:
             return self._saw_failure_marker
 
+    @property
+    def open_run(self):
+        with self._lock:
+            return self._open_run
+
     def verdict(self):
         with self._lock:
             blocks = list(self._blocks)
             marker = self._saw_failure_marker
             skipped_cases = self._skipped_cases
             rejected = self._rejected_headers
+            open_run = self._open_run
 
         executed = sum(block.executed for block in blocks)
         failed = sum(block.failed for block in blocks)
@@ -226,7 +239,8 @@ class SummaryParser:
         passed = max(0, executed - failed - skipped)
 
         ok = (
-            not marker
+            not open_run
+            and not marker
             and bool(blocks)
             and all(block.ok for block in blocks)
             and executed > 0
@@ -234,9 +248,19 @@ class SummaryParser:
             and unexpected == 0
             and passed > 0
         )
+        if open_run:
+            # A suite started that never produced its summary: the run did not
+            # finish, whatever the earlier blocks said.
+            status = "incomplete"
+        elif ok:
+            status = "passed"
+        elif blocks:
+            status = "failed"
+        else:
+            status = "incomplete"
         return {
             "suite": blocks[-1].suite if blocks else ALL_TESTS,
-            "status": "passed" if ok else ("failed" if blocks else "incomplete"),
+            "status": status,
             "ok": ok,
             "executed": executed,
             "passed": passed,
@@ -246,6 +270,7 @@ class SummaryParser:
             "blocks": len(blocks),
             "rejected_headers": rejected,
             "saw_failure_marker": marker,
+            "open_run": open_run,
             "summary_line": blocks[-1].summary_line if blocks else None,
         }
 
@@ -306,6 +331,7 @@ class Outcome:
         self.cancelled = None
         self.signal_used = None
         self.raw_exit = None
+        self.reader_timed_out = False
 
 
 #: Tee target for the runner's own diagnostics (set while ``--log`` is open).
@@ -313,17 +339,39 @@ _LOG = None
 _STDOUT_BROKEN = False
 
 
-def say(message):
+def _silence_stdout():
+    """Point fd 1 at /dev/null after EPIPE.
+
+    Python flushes stdout at interpreter shutdown; on a closed pipe that turns a
+    successful run into exit code 120. Redirecting the fd keeps the shell status
+    in agreement with the JSON.
+    """
     global _STDOUT_BROKEN
+    if _STDOUT_BROKEN:
+        return
+    _STDOUT_BROKEN = True
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, 1)
+        finally:
+            os.close(devnull)
+    except OSError:
+        pass
+
+
+def say(message):
     line = "sim-test: %s\n" % message
     if not _STDOUT_BROKEN:
         try:
             sys.stdout.write(line)
             sys.stdout.flush()
-        except (BrokenPipeError, ValueError):
-            _STDOUT_BROKEN = True
-        except OSError:
-            _STDOUT_BROKEN = True
+        except (BrokenPipeError, ValueError, OSError):
+            _silence_stdout()
     if _LOG is not None:
         _LOG.write(line)
 
@@ -572,9 +620,13 @@ def terminate(proc, pgid, steps, record):
 
 
 def drain_reader(reader, proc, done):
-    """Finish the reader before the log is closed; never wait on a grandchild."""
+    """Finish the reader before the log is closed; never wait on a grandchild.
+
+    Returns True when the reader is still alive afterwards, i.e. output may be
+    unread and the run cannot be trusted.
+    """
     if reader is None:
-        return
+        return False
     if not done[0]:
         reader.join(timeout=READER_DRAIN_GRACE)
     if reader.is_alive() and proc is not None and proc.stdout is not None:
@@ -584,11 +636,15 @@ def drain_reader(reader, proc, done):
         except (OSError, ValueError):
             pass
         reader.join(timeout=READER_DRAIN_GRACE)
+    return reader.is_alive()
 
 
 def shutdown_steps(outcome, args):
     if outcome.reason == "crash":
         return [(signal.SIGKILL, GROUP_SWEEP_GRACE)], False
+    # Cancellations and log failures end the run for reasons the tests did not
+    # cause, so they must never look like a post-summary watchdog intervention.
+    record = outcome.reason not in ("cancel", "log_error")
     if outcome.reason == "cancel":
         first = outcome.cancelled or signal.SIGTERM
         grace = min(max(args.sigterm_grace, 0.0), GROUP_SWEEP_GRACE)
@@ -596,12 +652,12 @@ def shutdown_steps(outcome, args):
             (first, grace),
             (signal.SIGTERM, grace),
             (signal.SIGKILL, GROUP_SWEEP_GRACE),
-        ], False
+        ], record
     return [
         (signal.SIGINT, args.sigint_grace),
         (signal.SIGTERM, args.sigterm_grace),
         (signal.SIGKILL, GROUP_SWEEP_GRACE),
-    ], True
+    ], record
 
 
 def stream_output(proc, state, log, reader_done, reader_error):
@@ -624,6 +680,7 @@ def stream_output(proc, state, log, reader_done, reader_error):
                 except (BrokenPipeError, ValueError, OSError):
                     # Our stdout is gone; keep draining and parsing regardless.
                     mirror = False
+                    _silence_stdout()
 
             if log is not None:
                 log.write(line)
@@ -646,6 +703,7 @@ def supervise(proc, pgid, state, outcome, cancellation, log, args):
     deadline = None
     generation = -1
     announced = 0
+    disarmed = False
 
     while True:
         if proc.poll() is not None:
@@ -666,7 +724,24 @@ def supervise(proc, pgid, state, outcome, cancellation, log, args):
             return
 
         completed = state.summary_count
+        if completed and state.open_run:
+            # A later suite is still running: the captured summary does not
+            # cover its output, so the watchdog must not fire while it runs.
+            if not disarmed:
+                disarmed = True
+                say("a later test suite is still running; watchdog disarmed")
+            deadline = None
+            generation = -1
+            time.sleep(POLL_INTERVAL)
+            continue
+
         if completed:
+            if disarmed:
+                disarmed = False
+                say(
+                    "test suite finished; re-arming the %.2fs post-summary grace"
+                    % args.summary_grace
+                )
             current = state.generation
             if deadline is None or current != generation:
                 if deadline is not None:
@@ -706,7 +781,9 @@ def cleanup(proc, pgid, reader, outcome, args, reader_done):
         pass
     outcome.raw_exit = proc.returncode
     sweep_group(pgid, args.sigterm_grace)
-    drain_reader(reader, proc, reader_done)
+    if drain_reader(reader, proc, reader_done):
+        say("error: the output reader did not finish; unread output may matter")
+        outcome.reader_timed_out = True
 
 
 def compute_exit_code(verdict, raw_exit, signal_used):
@@ -858,6 +935,14 @@ def main(argv=None):
 
     command = build_command(args, passthrough)
 
+    # Publish the placeholder before touching --log: a stale "passed" must not
+    # survive an early exit, including one caused by an unusable log path.
+    if args.summary_json:
+        try:
+            atomic_write_json(args.summary_json, base_payload(args))
+        except OSError as error:
+            parser.error("cannot write --summary-json: %s" % error)
+
     log = None
     if args.log:
         try:
@@ -886,14 +971,6 @@ def main(argv=None):
         shutdown_simulator(args.udid)
 
     try:
-        # Never leave a previous run's "passed" JSON behind if this one dies.
-        if args.summary_json:
-            try:
-                atomic_write_json(args.summary_json, base_payload(args))
-            except OSError as error:
-                say("error: could not write --summary-json: %s" % error)
-                return 1
-
         exit_code = 1
         try:
             say("running: %s" % " ".join(command))
@@ -942,7 +1019,21 @@ def main(argv=None):
             finally:
                 cleanup(proc, pgid, reader, outcome, args, reader_done)
 
+            # Shut the simulator down first, then consume any signal that
+            # arrived while escalating or shrinking the run: an operator's
+            # SIGTERM must win over the watchdog's own SIGINT.
+            shutdown_once()
+            signum = cancellation.signum()
+            if signum is not None and outcome.cancelled is None:
+                outcome.reason = "cancel"
+                outcome.cancelled = signum
+                outcome.signal_used = None
+                say("received %s; reporting a cancelled run" % signal.Signals(signum).name)
+
             verdict = state.verdict()
+            if outcome.reader_timed_out:
+                verdict = dict(verdict, status="incomplete", ok=False)
+
             cancelled = (
                 signal.Signals(outcome.cancelled).name
                 if outcome.cancelled is not None
@@ -976,7 +1067,6 @@ def main(argv=None):
 
             # Shut the simulator down while the signal handlers are still
             # armed, then print the verdict so the final line is the last one.
-            shutdown_once()
             say(final_line(verdict, outcome, cancelled, exit_code, log))
             return exit_code
         finally:
