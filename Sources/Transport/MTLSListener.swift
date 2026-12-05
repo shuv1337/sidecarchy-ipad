@@ -18,7 +18,16 @@ final class MTLSListener: @unchecked Sendable {
         var hello: HelloMessage
         /// Restrict to the loopback interface (used by tests).
         var loopbackOnly = false
+        /// At most this many accepted connections may be mid-handshake at once; further
+        /// connections are cancelled immediately (Rev 3: 4).
+        var maxPendingHandshakes = MTLSListener.defaultMaxPendingHandshakes
+        /// A connection that has not completed TLS 1.3 + pin verification within this long is
+        /// cancelled (Rev 3: 5 s).
+        var handshakeTimeout: TimeInterval = MTLSListener.defaultHandshakeTimeout
     }
+
+    static let defaultMaxPendingHandshakes = 4
+    static let defaultHandshakeTimeout: TimeInterval = 5
 
     static let name = "mTLS listener"
     /// The only ALPN this listener offers or accepts. Deliberately not configurable.
@@ -28,7 +37,10 @@ final class MTLSListener: @unchecked Sendable {
     /// The exact `hello` sent on every accepted session.
     let streamingHello: HelloMessage
     private let events: TransportEventHandler
-    private let queue = DispatchQueue(label: "dev.shuv.sidecarchy.mtls")
+    private let queue: DispatchQueue
+    /// Decides whether an authenticated peer becomes a display session or is told `busy`.
+    /// Nil keeps the Phase 0 behavior (every authenticated peer gets its own logging session).
+    private let admission: SessionAdmissionHandler?
     private let pins: PinSet
 
     // State below is confined to `queue`.
@@ -39,8 +51,17 @@ final class MTLSListener: @unchecked Sendable {
     private var pending: [ObjectIdentifier: NWConnection] = [:]
     private var sessions: [ObjectIdentifier: StreamSession] = [:]
 
-    init(configuration: Configuration, events: @escaping TransportEventHandler) {
+    /// - Parameter queue: serial queue for the listener, its connections, and sessions. Must not be
+    ///   the caller's queue when calling `start()`/`stop()`/`port` (they `sync` onto it).
+    init(
+        configuration: Configuration,
+        queue: DispatchQueue? = nil,
+        admission: SessionAdmissionHandler? = nil,
+        events: @escaping TransportEventHandler
+    ) {
         self.configuration = configuration
+        self.queue = queue ?? DispatchQueue(label: "dev.shuv.sidecarchy.mtls")
+        self.admission = admission
         self.events = events
         pins = PinSet(configuration.authorizedSenderPins)
         streamingHello = configuration.hello.stampedForStreaming(receiverID: configuration.identity.deviceID)
@@ -54,6 +75,16 @@ final class MTLSListener: @unchecked Sendable {
     /// Number of connections that have been accepted but not yet authenticated or dropped.
     var trackedConnectionCount: Int {
         queue.sync { pending.count + sessions.count }
+    }
+
+    /// Connections accepted but still mid-handshake.
+    var pendingHandshakeCount: Int {
+        queue.sync { pending.count }
+    }
+
+    /// True while an `NWListener` exists (not stopped, not failed closed).
+    var isListening: Bool {
+        queue.sync { listener != nil }
     }
 
     func start() throws {
@@ -160,7 +191,21 @@ final class MTLSListener: @unchecked Sendable {
         }
         let id = ObjectIdentifier(connection)
         let peer = connection.endpoint.shortDescription
+        guard pending.count < configuration.maxPendingHandshakes else {
+            events(.rejected(peer: peer, reason: .tooManyPendingHandshakes, detail: "\(pending.count) already pending"))
+            connection.forceCancel()
+            return
+        }
         pending[id] = connection
+        let timeout = configuration.handshakeTimeout
+        queue.asyncAfter(deadline: .now() + timeout) { [weak self, weak connection] in
+            // Still pending (not authenticated, failed, or cancelled) after the deadline: drop it.
+            guard let self, let connection, gen == self.generation, self.pending[id] === connection else { return }
+            self.pending[id] = nil
+            connection.stateUpdateHandler = nil
+            connection.forceCancel()
+            self.events(.rejected(peer: peer, reason: .handshakeTimeout, detail: "no completed handshake within \(timeout) s"))
+        }
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection else { return }
             switch state {
@@ -226,9 +271,11 @@ final class MTLSListener: @unchecked Sendable {
             return
         }
         events(.accepted(AcceptedHandshake(peer: peer, alpn: alpn, tlsVersion: facts.tlsVersion, cipherSuite: facts.cipherSuite, peerFingerprint: fp)))
+        let info = SessionPeer(transport: .wifi, endpoint: peer, fingerprint: fp, tlsVersion: facts.tlsVersion, cipherSuite: facts.cipherSuite)
         let session = StreamSession(
             connection: connection,
             peer: peer,
+            info: info,
             hello: streamingHello,
             queue: queue,
             events: events,
@@ -242,7 +289,17 @@ final class MTLSListener: @unchecked Sendable {
             default: break
             }
         }
-        session.start()
+        switch admission?(session) {
+        case .busy(let activeHost)?:
+            session.rejectBusy(activeHost: activeHost)
+        case .refuse(let reason)?:
+            session.refuse(reason)
+        case .accept(let delegate)?:
+            session.delegate = delegate
+            session.start()
+        case nil:
+            session.start()
+        }
     }
 
     private func reject(_ connection: NWConnection, peer: String, _ reason: RejectReason, _ detail: String) {

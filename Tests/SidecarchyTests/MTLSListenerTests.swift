@@ -11,6 +11,7 @@ final class MTLSListenerTests: XCTestCase {
     var recorder: EventRecorder!
     var listener: MTLSListener?
     var client: TestClient?
+    var extraClients: [TestClient] = []
 
     override func setUpWithError() throws {
         v = try Vectors.load()
@@ -22,16 +23,24 @@ final class MTLSListenerTests: XCTestCase {
 
     override func tearDown() {
         client?.cancel()
+        extraClients.forEach { $0.cancel() }
         listener?.stop()
         for tag in ["receiver", "sender", "rogue"] {
             IdentityStore.deleteImported(tag: "dev.shuv.sidecarchy.tests.\(tag)")
         }
     }
 
-    private func startListener(pins: [SPKIFingerprint], identity: DeviceIdentity? = nil) throws -> UInt16 {
+    private func startListener(
+        pins: [SPKIFingerprint],
+        identity: DeviceIdentity? = nil,
+        maxPendingHandshakes: Int = MTLSListener.defaultMaxPendingHandshakes,
+        handshakeTimeout: TimeInterval = MTLSListener.defaultHandshakeTimeout
+    ) throws -> UInt16 {
         let identity = identity ?? receiver!
         let hello = HelloMessage(pixelsWide: 2732, pixelsHigh: 2048, scale: 2.0, id: identity.deviceID)
-        let config = MTLSListener.Configuration(port: .any, identity: identity, authorizedSenderPins: pins, hello: hello, loopbackOnly: true)
+        var config = MTLSListener.Configuration(port: .any, identity: identity, authorizedSenderPins: pins, hello: hello, loopbackOnly: true)
+        config.maxPendingHandshakes = maxPendingHandshakes
+        config.handshakeTimeout = handshakeTimeout
         let l = MTLSListener(configuration: config, events: recorder.handler)
         listener = l
         let ready = recorder.expectation("listener ready") { if case .listenerReady = $0 { return true } else { return false } }
@@ -300,5 +309,64 @@ final class MTLSListenerTests: XCTestCase {
         XCTAssertEqual(l.trackedConnectionCount, 0)
         wait(for: [c.terminal], timeout: 10)
         XCTAssertEqual(c.frames.count, 1, "nothing after hello once stopped")
+    }
+
+    // MARK: Pre-authentication limits (Rev 3: 4 pending handshakes, 5 s deadline)
+
+    func testDefaultsMatchRev3Limits() {
+        XCTAssertEqual(MTLSListener.defaultMaxPendingHandshakes, 4)
+        XCTAssertEqual(MTLSListener.defaultHandshakeTimeout, 5)
+    }
+
+    func testFifthPendingHandshakeIsRejected() throws {
+        let port = try startListener(pins: [v.identities["sender"]!.fingerprint], handshakeTimeout: 60)
+        let l = try XCTUnwrap(listener)
+        // TCP peers that never send a ClientHello stay mid-handshake on the server.
+        for _ in 0..<4 {
+            let c = TestClient(port: port, parameters: .tcp)
+            extraClients.append(c)
+            c.start()
+            wait(for: [c.ready], timeout: 5)
+        }
+        XCTAssertTrue(waitUntil { l.pendingHandshakeCount == 4 }, "pending \(l.pendingHandshakeCount)")
+        let capped = recorder.expectation("cap enforced") {
+            if case .rejected(_, .tooManyPendingHandshakes, _) = $0 { return true } else { return false }
+        }
+        let fifth = TestClient(port: port, parameters: .tcp)
+        client = fifth
+        fifth.start()
+        wait(for: [capped, fifth.terminal], timeout: 10)
+        XCTAssertEqual(l.pendingHandshakeCount, 4, "the 5th handshake must never be tracked")
+        XCTAssertEqual(fifth.rawBytes.count, 0)
+        XCTAssertTrue(extraClients.allSatisfy { $0.terminalReason == nil }, "the first four are not disturbed")
+        XCTAssertTrue(recorder.accepted().isEmpty)
+    }
+
+    func testHandshakeDeadlineCancelsSilentPeer() throws {
+        let port = try startListener(pins: [v.identities["sender"]!.fingerprint], handshakeTimeout: 0.5)
+        let l = try XCTUnwrap(listener)
+        let timedOut = recorder.expectation("handshake deadline") {
+            if case .rejected(_, .handshakeTimeout, _) = $0 { return true } else { return false }
+        }
+        let c = TestClient(port: port, parameters: .tcp)
+        client = c
+        let started = Date()
+        c.start()
+        wait(for: [c.ready], timeout: 5)
+        wait(for: [timedOut, c.terminal], timeout: 5)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+        XCTAssertEqual(l.pendingHandshakeCount, 0)
+        XCTAssertEqual(c.rawBytes.count, 0)
+        XCTAssertTrue(recorder.accepted().isEmpty)
+
+        // A real sender completing in time is unaffected by the deadline.
+        let accepted = recorder.expectation("accepted") { if case .accepted = $0 { return true } else { return false } }
+        let good = TestClient(tlsPort: port, identity: sender, alpn: [Wire.alpnStreaming], serverPin: v.identities["receiver"]!.fingerprint)
+        extraClients.append(good)
+        good.start()
+        let hello = good.expectFrames(1)
+        wait(for: [accepted, hello], timeout: 10)
+        _ = waitUntil(timeout: 0.8) { false }
+        XCTAssertNil(good.terminalReason, "an authenticated session is no longer subject to the handshake deadline")
     }
 }

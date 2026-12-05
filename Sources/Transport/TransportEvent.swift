@@ -11,6 +11,8 @@ enum RejectReason: String, Sendable {
     case alpnMismatch = "ALPN mismatch"
     case notTLS13 = "not TLS 1.3"
     case tlsFailure = "TLS handshake failed"
+    case tooManyPendingHandshakes = "too many pending TLS handshakes"
+    case handshakeTimeout = "TLS handshake deadline exceeded"
 }
 
 struct AcceptedHandshake: Sendable {

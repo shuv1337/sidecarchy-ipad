@@ -31,15 +31,43 @@ final class Phase0Model {
     // Log
     private(set) var log: [LogEntry] = []
 
+    // Display session
+    private(set) var snapshot: SessionSnapshot
+    /// Whether the corner status pill is expanded.
+    var statusExpanded = true
+    /// Called when the session phase changes (UIKit root swaps idle ⇄ streaming).
+    @ObservationIgnored var onPhaseChange: ((SessionSnapshot.Phase) -> Void)?
+
+    let controller: DisplaySessionController
     private let store = IdentityStore()
-    private var mtls: MTLSListener?
-    private var usb: USBLoopbackListener?
     private static let senderPinKey = "phase0.senderFingerprint"
 
     var isRunningTests: Bool { ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil }
 
     init() {
         senderFingerprintText = UserDefaults.standard.string(forKey: Self.senderPinKey) ?? ""
+        let bounds = UIScreen.main.bounds
+        let geometry = DisplayGeometry(points: bounds.size, scale: UIScreen.main.scale)
+        snapshot = SessionSnapshot(geometry: geometry)
+        let sink = EventSink()
+        controller = DisplaySessionController(geometry: geometry, events: sink.handler)
+        sink.target = eventHandler()
+        // `DispatchQueue.main.async` is strictly FIFO (unstructured `Task`s are not), so rapid
+        // `streaming` → `idle` → `handshaking` transitions are applied in order.
+        controller.onSnapshot = { [weak self] snap in
+            DispatchQueue.main.async { self?.apply(snap) }
+        }
+    }
+
+    private func apply(_ snap: SessionSnapshot) {
+        let oldPhase = snapshot.phase
+        snapshot = snap
+        if snap.phase == .streaming && oldPhase != .streaming { statusExpanded = true }
+        if snap.phase != oldPhase { onPhaseChange?(snap.phase) }
+    }
+
+    func disconnect() {
+        controller.disconnect()
     }
 
     var parsedSenderPin: SPKIFingerprint? { SPKIFingerprint(string: senderFingerprintText) }
@@ -59,7 +87,7 @@ final class Phase0Model {
         guard !isRunningTests else { return }
         if identity == nil { loadIdentity() }
         refreshAddresses()
-        if usb == nil { startUSB() }
+        if !controller.isUSBListening { startUSB() }
     }
 
     func loadIdentity() {
@@ -114,16 +142,6 @@ final class Phase0Model {
         mtlsRunning ? stopMTLS() : startMTLS()
     }
 
-    private var currentHello: HelloMessage {
-        let screen = UIScreen.main
-        return HelloMessage(
-            pixelsWide: UInt32(screen.nativeBounds.width.rounded()),
-            pixelsHigh: UInt32(screen.nativeBounds.height.rounded()),
-            scale: Double(screen.nativeScale),
-            id: identity?.deviceID
-        )
-    }
-
     func startMTLS() {
         guard let identity else {
             append(.failure, "cannot start: no identity")
@@ -134,11 +152,8 @@ final class Phase0Model {
             return
         }
         UserDefaults.standard.set(senderFingerprintText, forKey: Self.senderPinKey)
-        let config = MTLSListener.Configuration(identity: identity, authorizedSenderPins: [pin], hello: currentHello)
-        let listener = MTLSListener(configuration: config, events: eventHandler())
         do {
-            try listener.start()
-            mtls = listener
+            try controller.startWiFi(identity: identity, authorizedSenderPins: [pin])
             mtlsRunning = true
             mtlsStatus = "Starting…"
             append(.info, "authorized sender pin \(pin.short)")
@@ -149,17 +164,14 @@ final class Phase0Model {
     }
 
     func stopMTLS() {
-        mtls?.stop()
-        mtls = nil
+        controller.stopWiFi()
         mtlsRunning = false
         mtlsStatus = "Stopped"
     }
 
     func startUSB() {
-        let listener = USBLoopbackListener(hello: currentHello, events: eventHandler())
         do {
-            try listener.start()
-            usb = listener
+            try controller.startUSB(receiverID: identity?.deviceID)
             usbStatus = "Starting…"
         } catch {
             usbStatus = "Failed closed: \(error)"
@@ -169,20 +181,36 @@ final class Phase0Model {
 
     func clearLog() { log.removeAll() }
 
+    // MARK: Scene lifecycle
+
+    func sceneDidBecomeActive() {
+        guard !isRunningTests else { return }
+        controller.sceneDidBecomeActive()
+    }
+
+    func sceneWillEnterForeground() {
+        guard !isRunningTests else { return }
+        controller.sceneWillEnterForeground()
+    }
+
+    func sceneWillResignActive() {
+        controller.sceneWillResignActive()
+    }
+
     private func eventHandler() -> TransportEventHandler {
         { [weak self] event in
-            Task { @MainActor in self?.handle(event) }
+            DispatchQueue.main.async { self?.handle(event) }
         }
     }
 
     private func handle(_ event: TransportEvent) {
         switch event {
         case .listenerReady(let name, let port):
-            if name == MTLSListener.name { mtlsStatus = "Listening on :\(port) (TLS 1.3, \(Wire.alpnStreaming))" }
+            if name == MTLSListener.name { mtlsRunning = true; mtlsStatus = "Listening on :\(port) (TLS 1.3, \(Wire.alpnStreaming))" }
             if name == USBLoopbackListener.name { usbStatus = "Listening on 127.0.0.1:\(port) (loopback only)"; usbListening = true }
         case .listenerFailed(let name, let detail):
-            if name == MTLSListener.name { mtlsStatus = "Failed: \(detail)"; mtlsRunning = false; mtls = nil }
-            if name == USBLoopbackListener.name { usbStatus = "Failed closed: \(detail)"; usbListening = false; usb = nil }
+            if name == MTLSListener.name { mtlsStatus = "Failed: \(detail)"; mtlsRunning = false }
+            if name == USBLoopbackListener.name { usbStatus = "Failed closed: \(detail)"; usbListening = false }
         default:
             break
         }
@@ -192,5 +220,20 @@ final class Phase0Model {
     private func append(_ severity: TransportEvent.Severity, _ text: String) {
         log.append(LogEntry(date: Date(), severity: severity, text: text))
         if log.count > 500 { log.removeFirst(log.count - 500) }
+    }
+}
+
+/// Lets the controller be created before `self` is fully initialized, then forwards events.
+private final class EventSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _target: TransportEventHandler?
+
+    var target: TransportEventHandler? {
+        get { lock.lock(); defer { lock.unlock() }; return _target }
+        set { lock.lock(); _target = newValue; lock.unlock() }
+    }
+
+    var handler: TransportEventHandler {
+        { [self] event in target?(event) }
     }
 }

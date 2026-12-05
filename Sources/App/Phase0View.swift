@@ -7,12 +7,13 @@ struct Phase0View: View {
     var body: some View {
         NavigationStack {
             Form {
+                sessionSection
                 identitySection
                 networkSection
                 senderSection
                 logSection
             }
-            .navigationTitle("Sidecarchy · Phase 0")
+            .navigationTitle("Sidecarchy")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Refresh", systemImage: "arrow.clockwise") { model.refreshAddresses() }
@@ -23,6 +24,40 @@ struct Phase0View: View {
     }
 
     // MARK: Sections
+
+    private var sessionSection: some View {
+        Section {
+            LabeledContent("State") {
+                Text(sessionStateText).foregroundStyle(model.snapshot.isActive ? .green : .secondary)
+            }
+            LabeledContent("Display") {
+                let g = model.snapshot.geometry
+                Text("\(g.pixelsWide)×\(g.pixelsHigh) @\(String(format: "%.0f", g.scale))x").monospacedDigit()
+            }
+            if model.snapshot.isActive {
+                Button("Disconnect", role: .destructive) { model.disconnect() }
+            }
+        } header: {
+            Text("Display session")
+        } footer: {
+            Text("Pin a Linux sender below and start the Wi-Fi listener, or connect over USB-C. The stream opens full screen once the sender welcomes this iPad.")
+        }
+    }
+
+    private var sessionStateText: String {
+        let s = model.snapshot
+        let transport: String
+        switch s.transport {
+        case .wifi: transport = "Wi-Fi · \(s.tlsVersion ?? "TLS 1.3")\(s.peerFingerprint.map { " · \($0)" } ?? "")"
+        case .usb: transport = "USB-C"
+        case nil: transport = ""
+        }
+        switch s.phase {
+        case .idle: return "Waiting for a sender"
+        case .handshaking: return "Handshaking (\(transport))"
+        case .streaming: return "Streaming (\(transport))"
+        }
+    }
 
     private var identitySection: some View {
         Section("Identity") {

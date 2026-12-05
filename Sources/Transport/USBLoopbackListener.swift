@@ -11,7 +11,8 @@ final class USBLoopbackListener: @unchecked Sendable {
     /// The exact `hello` sent on every session (`pv` always stamped to `3`).
     let streamingHello: HelloMessage
     private let events: TransportEventHandler
-    private let queue = DispatchQueue(label: "dev.shuv.sidecarchy.usb-loopback")
+    private let queue: DispatchQueue
+    private let admission: SessionAdmissionHandler?
 
     // State below is confined to `queue`.
     /// Bumped on every `start()`/`stop()`; callbacks from an older generation are discarded.
@@ -21,8 +22,18 @@ final class USBLoopbackListener: @unchecked Sendable {
     private var pending: [ObjectIdentifier: NWConnection] = [:]
     private var sessions: [ObjectIdentifier: StreamSession] = [:]
 
-    init(port: NWEndpoint.Port = NWEndpoint.Port(rawValue: Wire.usbLoopbackPort)!, hello: HelloMessage, events: @escaping TransportEventHandler) {
+    /// - Parameter queue: serial queue for the listener and its sessions. Must not be the caller's
+    ///   queue when calling `start()`/`stop()`/`port` (they `sync` onto it).
+    init(
+        port: NWEndpoint.Port = NWEndpoint.Port(rawValue: Wire.usbLoopbackPort)!,
+        hello: HelloMessage,
+        queue: DispatchQueue? = nil,
+        admission: SessionAdmissionHandler? = nil,
+        events: @escaping TransportEventHandler
+    ) {
         requestedPort = port
+        self.queue = queue ?? DispatchQueue(label: "dev.shuv.sidecarchy.usb-loopback")
+        self.admission = admission
         var stamped = hello
         stamped.pv = UInt32(Wire.protocolVersion)
         streamingHello = stamped
@@ -131,11 +142,22 @@ final class USBLoopbackListener: @unchecked Sendable {
                 }
                 self.events(.loopbackConnection(peer: peer))
                 let session = StreamSession(
-                    connection: connection, peer: peer, hello: self.streamingHello, queue: self.queue, events: self.events,
+                    connection: connection, peer: peer, info: .usb(endpoint: peer), hello: self.streamingHello,
+                    queue: self.queue, events: self.events,
                     onClose: { [weak self] in self?.sessions[id] = nil }
                 )
                 self.sessions[id] = session
-                session.start()
+                switch self.admission?(session) {
+                case .busy(let activeHost)?:
+                    session.rejectBusy(activeHost: activeHost)
+                case .refuse(let reason)?:
+                    session.refuse(reason)
+                case .accept(let delegate)?:
+                    session.delegate = delegate
+                    session.start()
+                case nil:
+                    session.start()
+                }
             case .failed(let error), .waiting(let error):
                 self.pending[id] = nil
                 self.sessions[id]?.close("\(error)")
