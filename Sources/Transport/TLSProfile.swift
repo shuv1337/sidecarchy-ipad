@@ -79,7 +79,7 @@ enum TLSProfile {
         requirePeerCertificate: Bool,
         verifyQueue: DispatchQueue,
         verify: @escaping @Sendable (PeerVerdict) -> Bool,
-        pins: PinSet
+        pins: @escaping @Sendable () -> PinSet
     ) -> NWProtocolTLS.Options {
         let tls = NWProtocolTLS.Options()
         let sec = tls.securityProtocolOptions
@@ -103,7 +103,7 @@ enum TLSProfile {
         // The `sec_trust_t` argument is deliberately ignored: copying its chain could trigger
         // platform trust evaluation. Only the raw presented certificates are inspected.
         sec_protocol_options_set_verify_block(sec, { metadata, _, complete in
-            complete(verify(verdict(forChain: presentedChain(metadata), pins: pins)))
+            complete(verify(verdict(forChain: presentedChain(metadata), pins: pins())))
         }, verifyQueue)
         return tls
     }

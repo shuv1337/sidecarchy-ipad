@@ -3,7 +3,7 @@ import SwiftUI
 /// Subtle corner pill shown over the stream. Collapses on its own a few seconds after it is
 /// expanded; tap it (or press ⌘⌥D, or tap with four fingers) to toggle.
 struct StatusPillView: View {
-    @Bindable var model: Phase0Model
+    @Bindable var model: AppModel
 
     static let autoHideDelay: Duration = .seconds(4)
 

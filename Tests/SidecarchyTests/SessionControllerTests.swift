@@ -674,6 +674,60 @@ final class SessionControllerTests: XCTestCase {
         c.withActiveSession { $0?.releaseHeldSendCompletions() }
     }
 
+    func testControlFramesAndFinalCloseShareTheFramed64KiBWindow() throws {
+        let c = makeController {
+            $0.closeFlushDeadline = 5
+            $0.statsInterval = 60
+        }
+        let port = try startUSB(c)
+        let client = try welcomedUSBClient(c, port: port)
+        XCTAssertNotNil(client.waitForFrame("ping"))
+        XCTAssertTrue(waitUntil { c.withActiveSession { $0?.outstandingBytes } == 0 })
+        let cap = 64 * 1024
+        let controls = (1...3).map { marker -> Data in
+            let prefix = #"{"type":"control\#(marker)","pad":""#
+            let suffix = "\"}"
+            let padding = cap - Framing.headerLength - prefix.utf8.count - suffix.utf8.count
+            return Data((prefix + String(repeating: "x", count: padding) + suffix).utf8)
+        }
+        let ended = InputEvent.touch(phase: .ended, x: 0.5, y: 0.5, t: nil)
+        let closing = ControlMessage.simple("closing")
+        c.withActiveSession { active in
+            guard let session = active else { return XCTFail("No active session") }
+            session.holdSendCompletions = true
+            session.send(controls[0])
+            XCTAssertEqual(session.outstandingBytes, cap)
+            session.send(controls[1])
+            session.sendInput(.touch(phase: .moved, x: 0.5, y: 0.5, t: nil))
+            session.sendInput(ended)
+            session.send(controls[2])
+            XCTAssertEqual(session.outstandingBytes, cap)
+            XCTAssertEqual(session.pendingInputCount, 4)
+
+            session.sendThenClose(closing, reason: "test close")
+            XCTAssertEqual(session.outstandingBytes, cap)
+            XCTAssertEqual(session.pendingInputCount, 4, "drop motion; keep controls and release; append closing")
+        }
+
+        let remaining = [controls[1], ended.jsonData(), controls[2], closing]
+        for (index, expected) in remaining.enumerated() {
+            XCTAssertTrue(waitUntil { c.withActiveSession { $0?.heldSendCompletionCount } == 1 })
+            c.withActiveSession { active in
+                guard let session = active else { return XCTFail("Session closed before the final completion") }
+                session.releaseNextHeldSendCompletion()
+                XCTAssertEqual(session.outstandingBytes, Framing.headerLength + expected.count)
+                XCTAssertLessThanOrEqual(session.outstandingBytes, cap)
+                XCTAssertEqual(session.pendingInputCount, remaining.count - index - 1)
+            }
+        }
+        XCTAssertNotNil(client.waitForFrame("closing"))
+        XCTAssertEqual(client.frames.suffix(5), [controls[0]] + remaining)
+        XCTAssertTrue(waitUntil { c.withActiveSession { $0?.heldSendCompletionCount } == 1 })
+        XCTAssertNil(client.terminalReason, "the terminal frame completion is still held")
+        c.withActiveSession { $0?.releaseNextHeldSendCompletion() }
+        wait(for: [client.terminal], timeout: 5)
+    }
+
     // MARK: Listener handles
 
     func testListenerHandleIsStoredOnlyAfterSuccessfulStart() throws {

@@ -13,6 +13,17 @@ struct InterfaceAddress: Hashable, Sendable, Identifiable {
 
 enum NetworkInterfaces {
     static func ipv4Addresses() -> [InterfaceAddress] {
+        addresses(family: AF_INET)
+    }
+
+    static func manualEndpoints(port: UInt16) -> [String] {
+        let endpoints = ipv4Addresses().map { "\($0.address):\(port)" }
+            + addresses(family: AF_INET6).map { "[\($0.address)]:\(port)" }
+        var seen = Set<String>()
+        return endpoints.filter { seen.insert($0).inserted }
+    }
+
+    private static func addresses(family: Int32) -> [InterfaceAddress] {
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0, let first = head else { return [] }
         defer { freeifaddrs(head) }
@@ -22,15 +33,19 @@ enum NetworkInterfaces {
             defer { cursor = entry.pointee.ifa_next }
             let flags = Int32(entry.pointee.ifa_flags)
             guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0,
-                  let sa = entry.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET)
+                  let sa = entry.pointee.ifa_addr, sa.pointee.sa_family == UInt8(family)
             else { continue }
             let name = cString(entry.pointee.ifa_name)
-            var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            guard inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            // The Darwin socket address carries the address length and family.
+            guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &buffer, socklen_t(buffer.count),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let text = buffer.withUnsafeBufferPointer { cString($0.baseAddress!) }
-            if text.hasPrefix("169.254.") { continue }
-            out.append(InterfaceAddress(interface: name, address: text, kind: isTailscale(text) ? .tailscale : .lan))
+            // A scoped IPv6 link-local address needs a zone on the *Linux* host; the iPad's
+            // interface scope isn't usable there. ULA and global IPv6 addresses need no scope.
+            if text.hasPrefix("169.254.") || text.contains("%") { continue }
+            let tailscale = isTailscale(text) || text.hasPrefix("fd7a:115c:a1e0:")
+            out.append(InterfaceAddress(interface: name, address: text, kind: tailscale ? .tailscale : .lan))
         }
         return out.sorted { ($0.kind == .lan ? 0 : 1, $0.interface) < ($1.kind == .lan ? 0 : 1, $1.interface) }
     }

@@ -125,7 +125,7 @@ final class MetalDisplayViewTests: XCTestCase {
     }
 
     func testRootViewControllerPausesStreamingViewCreatedWhileBackgrounded() {
-        let model = Phase0Model()
+        let model = AppModel()
         let root = RootViewController(model: model)
         root.loadViewIfNeeded()
         root.setRenderingPaused(true)

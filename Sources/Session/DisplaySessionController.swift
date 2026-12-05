@@ -203,7 +203,7 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
     }
 
     /// Starts (or restarts) the Wi-Fi TLS 1.3 mTLS listener for the given identity and sender pins.
-    func startWiFi(identity: DeviceIdentity, authorizedSenderPins: [SPKIFingerprint]) throws {
+    func startWiFi(identity: DeviceIdentity, authorizedSenderPins: [SPKIFingerprint], name: String = "Sidecarchy") throws {
         var hello = HelloMessage(pixelsWide: 1, pixelsHigh: 1, scale: 1, id: identity.deviceID)
         hello.maxFps = configuration.maxFps
         let config = MTLSListener.Configuration(
@@ -211,6 +211,7 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
             identity: identity,
             authorizedSenderPins: authorizedSenderPins,
             hello: hello,
+            advertisedName: name,
             loopbackOnly: configuration.wifiLoopbackOnly
         )
         try startWiFi(config)
@@ -237,9 +238,28 @@ final class DisplaySessionController: @unchecked Sendable, StreamSessionDelegate
         publishAsync()
     }
 
+    func updateWiFiPins(_ pins: [SPKIFingerprint], revoking revoked: SPKIFingerprint? = nil) {
+        let listener = withLock {
+            wifiConfig?.authorizedSenderPins = pins
+            return wifi
+        }
+        listener?.updatePins(pins, revoking: revoked)
+    }
+
+    func updateWiFiName(_ name: String) {
+        let listener = withLock {
+            wifiConfig?.advertisedName = name
+            return wifi
+        }
+        listener?.updateAdvertisedName(name)
+    }
+
     func stopWiFi() {
         let old = withLock { () -> MTLSListener? in defer { wifi = nil; wifiConfig = nil }; return wifi }
-        old?.stop()
+        old?.stop(closing: { [self] in
+            guard active?.info.transport == .wifi else { return nil }
+            return active
+        })
         publishAsync()
     }
 

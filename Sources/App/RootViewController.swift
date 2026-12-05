@@ -1,12 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// Root of the single window scene. Shows the idle/diagnostic screen until a session is
+/// Root of the single window scene. Shows Home until a session is
 /// streaming, then the edge-to-edge stream. Reports the window's pixel geometry (rotation,
 /// Stage Manager resizes) to the session controller, which debounces re-`hello`s.
 final class RootViewController: UIViewController {
-    private let model: Phase0Model
-    private let idle: UIHostingController<Phase0View>
+    private let model: AppModel
+    private let idle: UIHostingController<HomeView>
     private var streaming: StreamingViewController?
     /// True while the scene is in the background; applied to any streaming view created then.
     private(set) var isRenderingPaused = false
@@ -15,9 +15,9 @@ final class RootViewController: UIViewController {
     /// The streaming child, while one is embedded.
     var streamingViewController: StreamingViewController? { streaming }
 
-    init(model: Phase0Model) {
+    init(model: AppModel) {
         self.model = model
-        idle = UIHostingController(rootView: Phase0View(model: model))
+        idle = UIHostingController(rootView: HomeView(model: model))
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -62,7 +62,7 @@ final class RootViewController: UIViewController {
 
     // MARK: Full-screen presentation
 
-    override var prefersStatusBarHidden: Bool { true }
+    override var prefersStatusBarHidden: Bool { isStreaming }
     override var prefersHomeIndicatorAutoHidden: Bool { isStreaming }
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { isStreaming ? .all : [] }
 

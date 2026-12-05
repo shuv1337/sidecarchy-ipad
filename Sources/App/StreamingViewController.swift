@@ -3,12 +3,12 @@ import UIKit
 
 /// Full-screen stream: Metal display, input capture layered on top, and the corner status pill.
 final class StreamingViewController: UIViewController {
-    private let model: Phase0Model
+    private let model: AppModel
     let displayView: MetalDisplayView
     private let captureView: InputCaptureView
     private let pill: UIHostingController<StatusPillView>
 
-    init(model: Phase0Model) {
+    init(model: AppModel) {
         self.model = model
         displayView = MetalDisplayView(mailbox: model.controller.mailbox)
         captureView = InputCaptureView(frame: .zero)

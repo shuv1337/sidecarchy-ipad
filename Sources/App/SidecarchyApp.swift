@@ -17,7 +17,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 /// (Control Center, Notification Center, Stage Manager focus changes) leaves the stream running.
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
-    private var model: Phase0Model?
+    private var model: AppModel?
     private lazy var backgroundTasks = BackgroundTaskTracker.application()
 
     /// Fallback for the `sleeping` flush; the session itself force-closes a stalled flush after
@@ -28,7 +28,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
-        let model = Phase0Model()
+        let model = AppModel()
         self.model = model
         let window = UIWindow(windowScene: windowScene)
         window.rootViewController = RootViewController(model: model)
@@ -56,6 +56,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         // unscheduled) once the app is in the background.
         root?.setRenderingPaused(true)
         guard let model else { return }
+        model.endPairing()
         let task = backgroundTasks.begin(name: "Sidecarchy sleeping flush")
         model.controller.sceneDidEnterBackground { [weak self] in
             DispatchQueue.main.async { self?.backgroundTasks.end(task) }
