@@ -38,7 +38,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSLocalNetworkUsageDescription: Sidecarchy listens on your local network so your paired Linux computer can stream its display to this iPad.
+        NSCameraUsageDescription: Sidecarchy uses the camera to scan the pairing QR code displayed on your Linux computer.
+        NSLocalNetworkUsageDescription: Sidecarchy uses the local network to discover and pair with your Linux computer for encrypted Wi-Fi display streaming.
         NSBonjourServices:
           - _sidecarchy._tcp
           - _sidecarchy-pair._tcp

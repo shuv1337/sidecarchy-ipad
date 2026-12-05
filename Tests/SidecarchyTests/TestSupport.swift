@@ -182,7 +182,7 @@ final class TestClient: @unchecked Sendable {
                 if case .authorized = verdict { return true }
                 return false
             },
-            pins: PinSet([serverPin])
+            pins: { PinSet([serverPin]) }
         )
         configure?(tls.securityProtocolOptions)
         self.init(port: port, parameters: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))

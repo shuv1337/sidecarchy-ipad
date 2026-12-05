@@ -29,8 +29,10 @@
 		<string>_sidecarchy._tcp</string>
 		<string>_sidecarchy-pair._tcp</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Sidecarchy uses the camera to scan the pairing QR code displayed on your Linux computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Sidecarchy listens on your local network so your paired Linux computer can stream its display to this iPad.</string>
+	<string>Sidecarchy uses the local network to discover and pair with your Linux computer for encrypted Wi-Fi display streaming.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

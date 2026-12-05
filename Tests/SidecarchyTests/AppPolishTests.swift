@@ -38,7 +38,7 @@ final class AppPolishTests: XCTestCase {
     }
 
     func testSnapshotsAreAppliedInFIFOOrder() {
-        let model = Phase0Model()
+        let model = AppModel()
         var phases: [SessionSnapshot.Phase] = []
         model.onPhaseChange = { phases.append($0) }
         let deliver = try! XCTUnwrap(model.controller.onSnapshot)

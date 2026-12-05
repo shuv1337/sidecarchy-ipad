@@ -20,7 +20,7 @@ Sidecarchy for iPad turns an iPad into a low-latency extended external monitor o
 
 **Phase 0 (Crypto & Interop Spike):** Keychain / Secure Enclave `SecIdentity` with a DER X.509 v3 certificate, TLS 1.3 mTLS listener with SPKI pinning, and the loopback-only USB-C listener.
 
-**Phase 1 Slice A (Video, Input & Session):** Live H.264 streaming over Wi-Fi (mTLS) and USB-C: VideoToolbox decode, zero-copy Metal display, touch / two-finger scroll / Apple Pencil input, one active host at a time, rotation and Stage Manager resizes, and background handling. Pairing is still manual (paste the Linux sender fingerprint on the idle screen); QR pairing follows in a later slice.
+**Phase 1 (iPad receiver MVP):** Live H.264 streaming over Wi-Fi (mTLS) and USB-C, VideoToolbox decode and Metal display, touch / scroll / Apple Pencil input, and QR pairing with Keychain-backed trust. USB-C works without pairing. For Wi-Fi, show a pairing QR code on Linux, tap **Scan QR to Pair Computer** on the iPad (or paste the pairing URI), and confirm the fingerprints on Linux. If discovery is blocked, enter one of the iPad’s displayed addresses in Linux’s manual-dial field.
 
 ## Building
 
@@ -38,17 +38,18 @@ xcodebuild test -project Sidecarchy.xcodeproj -scheme Sidecarchy \
 ### Layout
 
 - `Sources/Crypto/` — pure-Swift ASN.1 DER encoder/parser, self-signed X.509 v3 builder (§5.2), DER SPKI extraction, `spki_sha256` / `derive_id` / pairing tag, and the Keychain `IdentityStore` (Secure Enclave first, software Keychain fallback with a recorded reason).
+- `Sources/Pairing/` — strict QR URI parsing, the ephemeral pairing listener, and the device-local Keychain trust store.
 - `Sources/Wire/` — pv-3 framing, reassembly, demux, and the `hello` encoder.
 - `Sources/Transport/` — TLS 1.3 mTLS listener on `:9443` (`sidecarchy-od/3`, SPKI pin in the verify block, post-handshake ALPN enforcement), the loopback-only `127.0.0.1:9000` USB listener, and the pv-3 `StreamSession`.
 - `Sources/Media/` — Annex B parser (telemetry prefix, 3/4-byte start codes, AUD/filler stripping, AVCC packing), VideoToolbox H.264 decoder, 1-slot decoded-frame mailbox, colorimetry (BT.601 limited by default, BT.709 / full range from tags), and the `CAMetalLayer` display with its YCbCr shader.
 - `Sources/Input/` — coordinate mapping (aspect-fit, normalized coordinates, scroll scaling) and the touch / scroll / Apple Pencil capture view.
 - `Sources/Session/` — `DisplaySessionController`: both listeners, the one active session (busy / same-host replace), debounced re-`hello`, 1 Hz `stats`, keyframe requests, and scene lifecycle.
-- `Sources/App/` — UIKit scene lifecycle, full-screen stream with the corner status pill (tap, ⌘⌥D, or a four-finger tap), and the diagnostic idle screen.
+- `Sources/App/` — UIKit scene lifecycle, full-screen stream with the corner status pill (tap, ⌘⌥D, or a four-finger tap), and SwiftUI Home, scanner, and pairing status.
 - `Tests/SidecarchyTests/` — vector conformance, certificates, Keychain identity, live loopback mTLS / USB tests, Annex B, decoder (real VideoToolbox-encoded H.264), GPU color conversion, input mapping, and end-to-end session tests.
 
 ### Lifecycle notes
 
-- `sleeping` is sent only from `sceneDidEnterBackground` (inside a short background task). Control Center, Notification Center, and Stage Manager focus changes (`sceneWillResignActive`) leave the stream running.
+- `sceneDidEnterBackground` cancels any pairing in progress and sends `sleeping` to the active streaming peer inside a short background task. Control Center, Notification Center, and Stage Manager focus changes (`sceneWillResignActive`) leave the stream running.
 - On `sceneDidBecomeActive`, failed or cancelled listeners are recreated and, after a real background, the decoder is reset and a keyframe requested.
 
 ## License

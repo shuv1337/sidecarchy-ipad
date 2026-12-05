@@ -169,7 +169,7 @@ final class MTLSListenerTests: XCTestCase {
         }
         let tls = TLSProfile.options(
             identity: nil, alpn: [Wire.alpnStreaming], requirePeerCertificate: false,
-            verifyQueue: .global(), verify: { _ in true }, pins: PinSet([])
+            verifyQueue: .global(), verify: { _ in true }, pins: { PinSet([]) }
         )
         let c = TestClient(port: port, parameters: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
         client = c

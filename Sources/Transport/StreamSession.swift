@@ -58,8 +58,8 @@ typealias SessionAdmissionHandler = (StreamSession) -> SessionAdmission
 /// coalesced so at most one latest update per motion kind waits between contact transitions;
 /// contact transitions (`began`/`ended`/`cancelled`, pencil `down`/`up`, `proximity`) are always
 /// queued in order. A frame is sent only if it keeps unprocessed bytes within the cap (a lone
-/// frame always goes on an idle connection). Control messages are never dropped or held by
-/// backpressure, but wait behind already-queued input so wire order matches call order. A final
+/// frame always goes on an idle connection). Control messages also wait for capacity and stay
+/// in call order with queued input. A final
 /// `sleeping`/`closing` first flushes queued contact transitions (dropping stale motion).
 final class StreamSession: @unchecked Sendable {
     let peer: String
@@ -89,7 +89,7 @@ final class StreamSession: @unchecked Sendable {
     private var videoCount = 0
     private var started = false
     private(set) var welcomed = false
-    /// Set as soon as a final frame is queued: nothing but that frame is sent afterwards.
+    /// Set as soon as a final frame is queued: no new frames can be enqueued afterwards.
     private(set) var closing = false
     private(set) var closed = false
 
@@ -107,6 +107,11 @@ final class StreamSession: @unchecked Sendable {
     /// stopped draining the connection) until `releaseHeldSendCompletions()`.
     var holdSendCompletions = false
     private var heldCompletions: [() -> Void] = []
+    var heldSendCompletionCount: Int { heldCompletions.count }
+
+    func releaseNextHeldSendCompletion() {
+        if !heldCompletions.isEmpty { heldCompletions.removeFirst()() }
+    }
 
     func releaseHeldSendCompletions() {
         holdSendCompletions = false
@@ -165,11 +170,10 @@ final class StreamSession: @unchecked Sendable {
         return true
     }
 
-    /// Sends one Receiver → Sender control payload. Never queued behind input, never dropped
-    /// for backpressure; ignored once the session is closing or closed.
+    /// Sends or queues one Receiver → Sender control payload in order.
     func send(_ payload: Data) {
         guard !closing, !closed else { return }
-        if pendingInput.isEmpty {
+        if pendingInput.isEmpty, canTransmitBytes(payloadBytes: payload.count) {
             transmit(payload, isInput: false, then: nil)
         } else {
             pendingInput.append(PendingInput(item: .control(payload), motion: nil))
@@ -194,11 +198,13 @@ final class StreamSession: @unchecked Sendable {
         outstandingBytes >= maxOutstandingBytes || outstandingInputMessages >= maxOutstandingInputMessages
     }
 
-    /// True if one more input frame of `payloadBytes` fits: `outstanding + frame <= cap`, or the
-    /// connection is idle (so an oversized frame can never deadlock the queue).
+    /// A lone oversized frame can go on an idle connection so it never deadlocks the queue.
+    func canTransmitBytes(payloadBytes: Int) -> Bool {
+        outstandingBytes == 0 || outstandingBytes + Framing.headerLength + payloadBytes <= maxOutstandingBytes
+    }
+
     func canTransmitInput(payloadBytes: Int) -> Bool {
-        guard outstandingInputMessages < maxOutstandingInputMessages else { return false }
-        return outstandingBytes == 0 || outstandingBytes + Framing.headerLength + payloadBytes <= maxOutstandingBytes
+        outstandingInputMessages < maxOutstandingInputMessages && canTransmitBytes(payloadBytes: payloadBytes)
     }
 
     /// Sends a final payload (e.g. `busy`, `closing`, `sleeping`), then closes once it is flushed.
@@ -212,12 +218,8 @@ final class StreamSession: @unchecked Sendable {
         pingTimer = nil
         // Queued contact transitions (releases above all) and control still go out, in order,
         // ahead of the final frame so the host never sees a stuck press; stale motion is dropped.
-        let ordered = pendingInput.filter { $0.motion == nil }
-        pendingInput.removeAll()
-        for entry in ordered { transmit(entry.item.payload, isInput: entry.item.isInput, then: nil) }
-        transmit(payload, isInput: false) { [weak self] in
-            self?.close(reason)
-        }
+        pendingInput.removeAll { $0.motion != nil }
+        pendingInput.append(PendingInput(item: .control(payload), motion: nil, closeReason: reason))
         let deadline = closeFlushDeadline
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + deadline)
@@ -227,6 +229,7 @@ final class StreamSession: @unchecked Sendable {
         }
         flushTimer = timer
         timer.resume()
+        drainPendingInput()
     }
 
     /// Answers a second sender: `busy` then close, without ever sending `hello`.
@@ -277,21 +280,22 @@ final class StreamSession: @unchecked Sendable {
         if isInput { outstandingInputMessages += 1 }
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
-            self.queue.async {
-                self.sendCompleted(size: size, isInput: isInput, error: error, then: completion)
+            self.queue.async { [self] in
+                let finish: () -> Void = { [weak self] in
+                    self?.sendCompleted(size: size, isInput: isInput, error: error, then: completion)
+                }
+                #if DEBUG
+                if self.holdSendCompletions {
+                    self.heldCompletions.append(finish)
+                    return
+                }
+                #endif
+                finish()
             }
         })
     }
 
     private func sendCompleted(size: Int, isInput: Bool, error: NWError?, then completion: (@Sendable () -> Void)?) {
-        #if DEBUG
-        if holdSendCompletions {
-            heldCompletions.append { [weak self] in
-                self?.sendCompleted(size: size, isInput: isInput, error: error, then: completion)
-            }
-            return
-        }
-        #endif
         outstandingBytes -= size
         if isInput { outstandingInputMessages -= 1 }
         guard !closed else { return }
@@ -324,6 +328,7 @@ final class StreamSession: @unchecked Sendable {
     private struct PendingInput {
         var item: PendingItem
         var motion: MotionKind?
+        var closeReason: String? = nil
     }
 
     private static func motionKind(_ event: InputEvent) -> MotionKind? {
@@ -360,11 +365,18 @@ final class StreamSession: @unchecked Sendable {
     }
 
     private func drainPendingInput() {
-        while let head = pendingInput.first, !closing, !closed {
+        while let head = pendingInput.first, !closed {
             let payload = head.item.payload
-            if head.item.isInput, !canTransmitInput(payloadBytes: payload.count) { return }
+            let fits = head.item.isInput
+                ? canTransmitInput(payloadBytes: payload.count)
+                : canTransmitBytes(payloadBytes: payload.count)
+            guard fits else { return }
             pendingInput.removeFirst()
-            transmit(payload, isInput: head.item.isInput, then: nil)
+            if let reason = head.closeReason {
+                transmit(payload, isInput: false) { [weak self] in self?.close(reason) }
+            } else {
+                transmit(payload, isInput: head.item.isInput, then: nil)
+            }
         }
     }
 
@@ -409,12 +421,13 @@ final class StreamSession: @unchecked Sendable {
             return "sender supports pv \(min)...\(pv), receiver speaks pv \(Wire.protocolVersion)"
         }
         if let codec = msg.fields["codec"] {
-            guard let name = codec as? String, supportedCodecs.contains(name) else { return "unsupported codec \(codec)" }
+            guard let name = codec as? String, supportedCodecs.contains(name) else { return "unsupported codec" }
         }
         return nil
     }
 
     private func handle(_ payload: Data) {
+        guard !closing else { return }
         switch Demux.classify(payload) {
         case .video:
             guard welcomed else {
@@ -424,7 +437,6 @@ final class StreamSession: @unchecked Sendable {
                 }
                 return
             }
-            guard !closing else { return }
             videoCount += 1
             if videoCount == 1 || videoCount % 120 == 0 {
                 events(.videoFrame(peer: peer, bytes: payload.count, count: videoCount))
@@ -440,8 +452,7 @@ final class StreamSession: @unchecked Sendable {
                 let pv = msg.int("pv").map(String.init) ?? "?"
                 let min = msg.int("min").map(String.init) ?? "?"
                 var summary = "pv=\(pv) min=\(min)"
-                if let codec = msg.string("codec") { summary += " codec=\(codec)" }
-                if let sender = msg.string("senderId") { summary += " senderId=\(sender)" }
+                if msg.string("codec") == "h264" { summary += " codec=h264" }
                 guard !welcomed else {
                     events(.controlFrame(peer: peer, type: "welcome", summary: "duplicate ignored (\(summary))"))
                     return
@@ -464,13 +475,11 @@ final class StreamSession: @unchecked Sendable {
                     events(.controlFrame(peer: peer, type: "pong", summary: ""))
                 }
             case "ping":
-                let keys = msg.fields.keys.filter { $0 != "type" }.sorted()
-                let summary = keys.map { "\($0)=\(msg.fields[$0] ?? "")" }.joined(separator: " ")
-                events(.controlFrame(peer: peer, type: "ping", summary: summary))
+                events(.controlFrame(peer: peer, type: "ping", summary: ""))
             case "updateRequired":
-                events(.controlFrame(peer: peer, type: "updateRequired", summary: msg.string("message") ?? ""))
+                events(.controlFrame(peer: peer, type: "updateRequired", summary: ""))
             default:
-                events(.controlFrame(peer: peer, type: msg.type, summary: "(\(payload.count) B)"))
+                events(.controlFrame(peer: peer, type: "unknown", summary: "(\(payload.count) B)"))
             }
             delegate?.session(self, didReceiveControl: msg)
         }

@@ -16,6 +16,7 @@ final class MTLSListener: @unchecked Sendable {
         /// Display geometry and descriptive fields. The listener always overwrites `id` with the
         /// identity's derived ID and `pv` with `3` (WIRE-PROTOCOL.md §4.1); see `streamingHello`.
         var hello: HelloMessage
+        var advertisedName: String?
         /// Restrict to the loopback interface (used by tests).
         var loopbackOnly = false
         /// At most this many accepted connections may be mid-handshake at once; further
@@ -32,6 +33,14 @@ final class MTLSListener: @unchecked Sendable {
     static let name = "mTLS listener"
     /// The only ALPN this listener offers or accepts. Deliberately not configurable.
     static let alpn = Wire.alpnStreaming
+    static let serviceType = "_sidecarchy._tcp"
+
+    static func service(name: String, receiverID: String) -> NWListener.Service {
+        NWListener.Service(
+            name: PairingNames.device(name), type: serviceType,
+            txtRecord: NWTXTRecord(["v": "1", "pv": "\(Wire.protocolVersion)", "tls": "1", "id": receiverID])
+        )
+    }
 
     let configuration: Configuration
     /// The exact `hello` sent on every accepted session.
@@ -41,7 +50,8 @@ final class MTLSListener: @unchecked Sendable {
     /// Decides whether an authenticated peer becomes a display session or is told `busy`.
     /// Nil keeps the Phase 0 behavior (every authenticated peer gets its own logging session).
     private let admission: SessionAdmissionHandler?
-    private let pins: PinSet
+    private var pins: PinSet
+    private var advertisedName: String?
 
     // State below is confined to `queue`.
     /// Bumped on every `start()`/`stop()`; callbacks from an older generation are discarded.
@@ -64,6 +74,7 @@ final class MTLSListener: @unchecked Sendable {
         self.admission = admission
         self.events = events
         pins = PinSet(configuration.authorizedSenderPins)
+        advertisedName = configuration.advertisedName
         streamingHello = configuration.hello.stampedForStreaming(receiverID: configuration.identity.deviceID)
     }
 
@@ -105,7 +116,7 @@ final class MTLSListener: @unchecked Sendable {
                     guard let self, self.generation == gen else { return false }
                     return self.handshakeVerdict(verdict)
                 },
-                pins: pins
+                pins: { [weak self] in self?.pins ?? PinSet([]) }
             )
             let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
             params.allowLocalEndpointReuse = false
@@ -116,6 +127,7 @@ final class MTLSListener: @unchecked Sendable {
                 listener = try NWListener(using: params)
             } else {
                 listener = try NWListener(using: params, on: configuration.port)
+                listener.service = makeService()
             }
             listener.stateUpdateHandler = { [weak self] state in
                 self?.handleListenerState(state, generation: gen)
@@ -133,7 +145,38 @@ final class MTLSListener: @unchecked Sendable {
         queue.sync { stopLocked() }
     }
 
-    private func stopLocked() {
+    /// The controller retains its active session until the final frame flushes.
+    func stop(closing activeSession: @escaping @Sendable () -> StreamSession?) {
+        queue.sync {
+            let active = activeSession()
+            stopLocked(keeping: active)
+            active?.sendThenClose(ControlMessage.simple("closing"), reason: "encrypted Wi-Fi disabled")
+        }
+    }
+
+    func updatePins(_ updated: [SPKIFingerprint], revoking revoked: SPKIFingerprint?) {
+        queue.sync {
+            pins = PinSet(updated)
+            if let revoked {
+                for session in Array(sessions.values) where session.info.fingerprint == revoked {
+                    session.sendThenClose(ControlMessage.simple("closing"), reason: "computer unpaired")
+                }
+            }
+        }
+    }
+
+    func updateAdvertisedName(_ name: String) {
+        queue.sync {
+            advertisedName = name
+            if !configuration.loopbackOnly { listener?.service = makeService() }
+        }
+    }
+
+    private func makeService() -> NWListener.Service? {
+        advertisedName.map { Self.service(name: $0, receiverID: configuration.identity.deviceID) }
+    }
+
+    private func stopLocked(keeping preserved: StreamSession? = nil) {
         generation &+= 1
         listener?.cancel()
         listener = nil
@@ -145,7 +188,7 @@ final class MTLSListener: @unchecked Sendable {
         }
         let active = Array(sessions.values)
         sessions.removeAll()
-        for s in active { s.close("listener stopped") }
+        for s in active where s !== preserved { s.close("listener stopped") }
     }
 
     private func handshakeVerdict(_ verdict: PeerVerdict) -> Bool {
