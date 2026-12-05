@@ -32,6 +32,18 @@ xcodebuild test -project Sidecarchy.xcodeproj -scheme Sidecarchy \
   -destination 'platform=iOS Simulator,name=<any iPad simulator>'
 ```
 
+For scripted runs, `scripts/sim-test.py` drives the same suite with a bounded
+post-summary watchdog: after the top-level `All tests` summary it waits 15s for
+`xcodebuild` to exit on its own, then escalates `SIGINT` -> `SIGTERM` -> `SIGKILL`.
+That covers the Xcode 27.2 beta hang where the summary is printed but the process
+never exits, without turning a passing suite into a failure or a hang. It fails
+closed on any missing/failed summary, and writes an optional JSON summary:
+
+```sh
+./scripts/sim-test.py --udid <SIMULATOR_UDID> --jobs 6 --shutdown-sim \
+  --summary-json /tmp/sim-test-summary.json
+```
+
 `Sidecarchy.xcodeproj` is generated from `project.yml` and is not checked in. Pass your own
 `DEVELOPMENT_TEAM` when building for a physical device.
 
