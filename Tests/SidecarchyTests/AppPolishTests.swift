@@ -37,6 +37,16 @@ final class AppPolishTests: XCTestCase {
         XCTAssertEqual(StatusPillView.droppedText(s), "12 dropped")
     }
 
+    func testWiFiPortFormattingOmitsThousandsGrouping() {
+        let formatted = HomeView.wifiPortFingerprintText(port: 9443, fingerprintShort: "4374-8885")
+        XCTAssertEqual(formatted, ":9443 · 4374-8885")
+        XCTAssertFalse(formatted.contains(","))
+
+        let highPort = HomeView.wifiPortFingerprintText(port: 65535, fingerprintShort: "abcd-ef01")
+        XCTAssertEqual(highPort, ":65535 · abcd-ef01")
+        XCTAssertFalse(highPort.contains(","))
+    }
+
     func testSnapshotsAreAppliedInFIFOOrder() {
         let model = AppModel()
         var phases: [SessionSnapshot.Phase] = []
