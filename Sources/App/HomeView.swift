@@ -67,8 +67,11 @@ struct HomeView: View {
 
             if model.wifiEnabled, let identity = model.identity {
                 LabeledContent("Wi-Fi port / fingerprint") {
-                    Text(":\(model.wifiListeningPort ?? model.streamingPort) · \(identity.fingerprint.short)")
-                        .font(.system(.subheadline, design: .monospaced))
+                    Text(verbatim: Self.wifiPortFingerprintText(
+                        port: model.wifiListeningPort ?? model.streamingPort,
+                        fingerprintShort: identity.fingerprint.short
+                    ))
+                    .font(.system(.subheadline, design: .monospaced))
                 }
             }
         } footer: {
@@ -178,6 +181,10 @@ struct HomeView: View {
     private func saveName() {
         model.setDisplayName(nameDraft)
         nameDraft = model.displayName
+    }
+
+    static func wifiPortFingerprintText(port: UInt16, fingerprintShort: String) -> String {
+        ":\(String(port)) · \(fingerprintShort)"
     }
 
     private var diagnosticsSection: some View {

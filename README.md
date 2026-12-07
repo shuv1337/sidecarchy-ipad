@@ -2,7 +2,7 @@
 
 An independent, MIT-licensed iPadOS display receiver built for [Sidecarchy](https://github.com/shuv1337/sidecarchy) on Omarchy and Hyprland.
 
-Sidecarchy for iPad turns an iPad into a low-latency extended external monitor over **mutually authenticated TLS 1.3 Wi-Fi** (pinned P-256 device keys, zero plaintext LAN listener) or **loopback-only USB-C (`usbmuxd`)**, using native Apple system frameworks (`Network`, `Security`, `CryptoKit`, `VideoToolbox`, `Metal`, `SwiftUI`, `UIKit`, `VisionKit`) with zero third-party Swift dependencies.
+Sidecarchy for iPad turns an iPad into a low-latency extended external monitor over **mutually authenticated TLS 1.3 Wi-Fi** (pinned P-256 device keys, zero plaintext LAN listener) or **loopback-only USB-C (`usbmuxd`)**, using native Apple system frameworks (`Network`, `Security`, `CryptoKit`, `VideoToolbox`, `Metal`, `SwiftUI`, `UIKit`, `AVFoundation`) with zero third-party Swift dependencies.
 
 ## Security Design
 

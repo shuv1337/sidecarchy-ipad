@@ -1,15 +1,13 @@
-import AVFoundation
 import SwiftUI
-import VisionKit
 
 struct QRScannerSheet: View {
     let model: AppModel
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @State private var submitted = false
-    @State private var scannerAvailable = false
-    @State private var cameraAccessDenied = false
     @State private var pasteEmpty = false
+    @State private var accessModel = QRScannerAccessModel()
+    @State private var scanGate = QRScanGate()
 
     var body: some View {
         NavigationStack {
@@ -47,29 +45,22 @@ struct QRScannerSheet: View {
 
     private var scanner: some View {
         VStack(spacing: 0) {
-            if scannerAvailable {
-                BarcodeScanner(onCode: submit, onUnavailable: { scannerAvailable = false })
-                    .frame(maxHeight: .infinity)
-                    .accessibilityLabel("Pairing QR code camera")
-            } else if cameraAccessDenied {
-                ContentUnavailableView(
-                    "Camera access is off", systemImage: "camera.fill",
-                    description: Text("Allow camera access in Settings to scan a code, or paste the pairing URI from your Linux computer.")
-                )
-            } else {
-                ContentUnavailableView(
-                    "Scan or paste a pairing code", systemImage: "qrcode",
-                    description: Text("Open the pairing screen on your Linux computer. If a camera is unavailable, copy its pairing URI and paste it here.")
-                )
-            }
+            scannerContent
             VStack(spacing: 8) {
-                if scannerAvailable {
+                if accessModel.state == .ready {
                     Text("Point the camera at the QR code on your Linux computer.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
-                if cameraAccessDenied {
+                if accessModel.state == .needsPermission {
+                    Button("Allow Camera Access", systemImage: "camera") {
+                        Task { await accessModel.requestPermissionIfNeeded() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(accessModel.requestInFlight)
+                }
+                if accessModel.state == .denied {
                     Button("Open Settings", systemImage: "gear") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                     }
@@ -88,17 +79,69 @@ struct QRScannerSheet: View {
             .padding()
             .background(.regularMaterial)
         }
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { return }
-            if DataScannerViewController.isSupported,
-               AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
-                _ = await AVCaptureDevice.requestAccess(for: .video)
+        .onAppear {
+            scanGate.reset()
+            Task { await accessModel.prepare() }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                accessModel.refreshStatus()
             }
-            guard !Task.isCancelled else { return }
-            let status = AVCaptureDevice.authorizationStatus(for: .video)
-            cameraAccessDenied = status == .denied || status == .restricted
-            scannerAvailable = status == .authorized && DataScannerViewController.isSupported
-                && DataScannerViewController.isAvailable
+        }
+    }
+
+    @ViewBuilder
+    private var scannerContent: some View {
+        switch accessModel.state {
+        case .checking:
+            ProgressView("Checking camera access…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .ready:
+            ZStack {
+                QRCameraPreviewView(
+                    scanGate: scanGate,
+                    onCode: submit,
+                    onUnavailable: { accessModel.markUnavailable($0) },
+                    onInterruption: { accessModel.handleInterruption($0) },
+                    onInterruptionEnded: { accessModel.handleInterruptionEnded() }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityLabel("Pairing QR code camera")
+
+                if let interruptionMessage = accessModel.interruptionMessage {
+                    ContentUnavailableView(
+                        "Camera paused",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(interruptionMessage)
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.ultraThinMaterial)
+                }
+            }
+        case .needsPermission:
+            ContentUnavailableView(
+                "Allow camera access",
+                systemImage: "camera.viewfinder",
+                description: Text("Allow Sidecarchy to use the camera to scan the pairing QR code on your Linux computer, or paste the pairing URI below.")
+            )
+        case .denied:
+            ContentUnavailableView(
+                "Camera access is off",
+                systemImage: "camera.fill",
+                description: Text("Allow camera access in Settings to scan a code, or paste the pairing URI from your Linux computer.")
+            )
+        case .restricted:
+            ContentUnavailableView(
+                "Camera access is restricted",
+                systemImage: "lock.shield",
+                description: Text("Camera access is restricted by Screen Time or a device profile. Copy the pairing URI from your Linux computer and paste it here.")
+            )
+        case .unavailable(let reason):
+            ContentUnavailableView(
+                "Camera unavailable",
+                systemImage: "qrcode",
+                description: Text(reason)
+            )
         }
     }
 
@@ -140,6 +183,7 @@ struct QRScannerSheet: View {
                     Text(message).foregroundStyle(.secondary)
                     Button("Try Another Code") {
                         model.pairing.cancel()
+                        scanGate.reset()
                         submitted = false
                     }
                 }
@@ -175,67 +219,6 @@ struct QRScannerSheet: View {
             Text("Manual or Tailscale address")
         } footer: {
             Text("If discovery does not work, enter one of these addresses in the manual-dial field on Linux.")
-        }
-    }
-}
-
-private struct BarcodeScanner: UIViewControllerRepresentable {
-    let onCode: (String) -> Void
-    let onUnavailable: () -> Void
-
-    func makeUIViewController(context: Context) -> ScannerContainer {
-        ScannerContainer(onCode: onCode, onUnavailable: onUnavailable)
-    }
-
-    func updateUIViewController(_ controller: ScannerContainer, context: Context) {}
-
-    final class ScannerContainer: UIViewController, DataScannerViewControllerDelegate {
-        private let scanner = DataScannerViewController(
-            recognizedDataTypes: [.barcode(symbologies: [.qr])],
-            recognizesMultipleItems: false, isHighlightingEnabled: true
-        )
-        private let onCode: (String) -> Void
-        private let onUnavailable: () -> Void
-
-        init(onCode: @escaping (String) -> Void, onUnavailable: @escaping () -> Void) {
-            self.onCode = onCode
-            self.onUnavailable = onUnavailable
-            super.init(nibName: nil, bundle: nil)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-        override func viewDidLoad() {
-            super.viewDidLoad()
-            scanner.delegate = self
-            addChild(scanner)
-            scanner.view.frame = view.bounds
-            scanner.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            view.addSubview(scanner.view)
-            scanner.didMove(toParent: self)
-        }
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            do { try scanner.startScanning() }
-            catch { onUnavailable() }
-        }
-
-        override func viewWillDisappear(_ animated: Bool) {
-            super.viewWillDisappear(animated)
-            scanner.stopScanning()
-        }
-
-        func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem],
-                         allItems: [RecognizedItem]) {
-            guard case .barcode(let barcode)? = addedItems.first, let text = barcode.payloadStringValue else { return }
-            dataScanner.stopScanning()
-            onCode(text)
-        }
-
-        func dataScanner(_ dataScanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
-            onUnavailable()
         }
     }
 }
