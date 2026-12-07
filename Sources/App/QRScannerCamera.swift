@@ -113,6 +113,7 @@ final class QRScannerAccessModel {
 
         switch authorizationStatus() {
         case .authorized:
+            interruptionMessage = nil
             state = .ready
         case .denied:
             interruptionMessage = nil
@@ -148,6 +149,7 @@ final class QRScannerAccessModel {
             if case .unavailable = state {
                 return
             }
+            interruptionMessage = nil
             state = .ready
         case .denied:
             interruptionMessage = nil
@@ -237,6 +239,7 @@ struct QRCameraPreviewView: UIViewControllerRepresentable {
 final class QRCameraViewController: UIViewController {
     private let worker: CaptureSessionWorker
     private let observers = ObserverBag()
+    private let onCode: @MainActor (String) -> Void
     private let onInterruption: @MainActor (AVCaptureSession.InterruptionReason?) -> Void
     private let onInterruptionEnded: @MainActor () -> Void
     private let onUnavailable: @MainActor (String) -> Void
@@ -254,19 +257,26 @@ final class QRCameraViewController: UIViewController {
         onInterruption: @escaping @MainActor (AVCaptureSession.InterruptionReason?) -> Void,
         onInterruptionEnded: @escaping @MainActor () -> Void
     ) {
+        self.onCode = onCode
         self.onUnavailable = onUnavailable
         self.onInterruption = onInterruption
         self.onInterruptionEnded = onInterruptionEnded
-        self.worker = CaptureSessionWorker(
-            scanGate: scanGate,
-            onCode: { payload in
-                Task { @MainActor in onCode(payload) }
+        self.worker = CaptureSessionWorker(scanGate: scanGate)
+        super.init(nibName: nil, bundle: nil)
+        self.worker.setHandlers(
+            onCode: { [weak self] payload in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTornDown else { return }
+                    self.onCode(payload)
+                }
             },
-            onUnavailable: { reason in
-                Task { @MainActor in onUnavailable(reason) }
+            onUnavailable: { [weak self] reason in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTornDown else { return }
+                    self.onUnavailable(reason)
+                }
             }
         )
-        super.init(nibName: nil, bundle: nil)
     }
 
     @available(*, unavailable)
@@ -274,6 +284,7 @@ final class QRCameraViewController: UIViewController {
 
     deinit {
         observers.removeAll()
+        worker.clearHandlers()
         worker.stop()
     }
 
@@ -292,7 +303,10 @@ final class QRCameraViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         previewLayer?.frame = view.bounds
+        CATransaction.commit()
         if let coordinator = rotationCoordinator {
             applyPreviewRotationAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
         }
@@ -323,6 +337,7 @@ final class QRCameraViewController: UIViewController {
         rotationObservation = nil
         rotationCoordinator = nil
         observers.removeAll()
+        worker.clearHandlers()
         worker.stop()
     }
 
@@ -369,6 +384,17 @@ final class QRCameraViewController: UIViewController {
 
         observers.add(center.addObserver(
             forName: AVCaptureSession.interruptionEndedNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isTornDown else { return }
+                self.onInterruptionEnded()
+            }
+        })
+
+        observers.add(center.addObserver(
+            forName: AVCaptureSession.didStartRunningNotification,
             object: session,
             queue: .main
         ) { [weak self] _ in
@@ -461,8 +487,9 @@ private final class CaptureSessionWorker: NSObject, AVCaptureMetadataOutputObjec
     private let sessionQueue = DispatchQueue(label: "dev.shuv.sidecarchy.qr-camera")
     private let metadataQueue = DispatchQueue(label: "dev.shuv.sidecarchy.qr-metadata")
     private let scanGate: QRScanGate
-    private let onCode: @Sendable (String) -> Void
-    private let onUnavailable: @Sendable (String) -> Void
+    private let handlerLock = NSLock()
+    private var onCode: (@Sendable (String) -> Void)?
+    private var onUnavailable: (@Sendable (String) -> Void)?
 
     // Accessed strictly on `sessionQueue`.
     private var isConfigured = false
@@ -471,15 +498,26 @@ private final class CaptureSessionWorker: NSObject, AVCaptureMetadataOutputObjec
 
     var session: AVCaptureSession { sessionHandle.session }
 
-    init(
-        scanGate: QRScanGate,
+    init(scanGate: QRScanGate) {
+        self.scanGate = scanGate
+        super.init()
+    }
+
+    func setHandlers(
         onCode: @escaping @Sendable (String) -> Void,
         onUnavailable: @escaping @Sendable (String) -> Void
     ) {
-        self.scanGate = scanGate
-        self.onCode = onCode
-        self.onUnavailable = onUnavailable
-        super.init()
+        handlerLock.withLock {
+            self.onCode = onCode
+            self.onUnavailable = onUnavailable
+        }
+    }
+
+    func clearHandlers() {
+        handlerLock.withLock {
+            onCode = nil
+            onUnavailable = nil
+        }
     }
 
     deinit {
@@ -495,12 +533,13 @@ private final class CaptureSessionWorker: NSObject, AVCaptureMetadataOutputObjec
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.shouldRun = true
+            guard !self.configurationFailed else { return }
             if !self.isConfigured {
                 guard let device = self.configureSession() else { return }
                 self.isConfigured = true
                 onDeviceConfigured(UncheckedSendableBox(value: device))
             }
-            guard self.shouldRun, !self.configurationFailed, !self.session.isRunning else { return }
+            guard self.shouldRun, !self.session.isRunning else { return }
             self.session.startRunning()
         }
     }
@@ -589,7 +628,8 @@ private final class CaptureSessionWorker: NSObject, AVCaptureMetadataOutputObjec
 
     private func failConfiguration(_ reason: String) {
         configurationFailed = true
-        onUnavailable(reason)
+        let handler = handlerLock.withLock { onUnavailable }
+        handler?(reason)
     }
 
     func metadataOutput(
@@ -604,7 +644,8 @@ private final class CaptureSessionWorker: NSObject, AVCaptureMetadataOutputObjec
                 continue
             }
             stop()
-            onCode(payload)
+            let handler = handlerLock.withLock { onCode }
+            handler?(payload)
             return
         }
     }

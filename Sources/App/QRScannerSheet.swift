@@ -81,6 +81,7 @@ struct QRScannerSheet: View {
         }
         .onAppear {
             scanGate.reset()
+            accessModel.handleInterruptionEnded()
             Task { await accessModel.prepare() }
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -146,7 +147,7 @@ struct QRScannerSheet: View {
     }
 
     private func submit(_ text: String) {
-        guard !submitted else { return }
+        guard !submitted, model.isPairingPresented else { return }
         submitted = true
         pasteEmpty = false
         model.submitPairingCode(text)

@@ -253,6 +253,42 @@ final class QRScannerTests: XCTestCase {
         XCTAssertNil(model.interruptionMessage)
     }
 
+    func testPrepareAndRefreshClearStaleInterruptionMessageWhenAuthorized() async {
+        let model = QRScannerAccessModel(
+            authorizationStatus: { .authorized },
+            requestAccess: { true },
+            hasVideoDevice: { true }
+        )
+
+        await model.prepare()
+        XCTAssertEqual(model.state, .ready)
+
+        // Simulate Split View interruption followed by returning to scanner via prepare().
+        model.handleInterruption(.videoDeviceNotAvailableWithMultipleForegroundApps)
+        XCTAssertNotNil(model.interruptionMessage)
+
+        await model.prepare()
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertNil(model.interruptionMessage)
+
+        // Simulate interruption followed by active-scene refreshStatus().
+        model.handleInterruption(.videoDeviceInUseByAnotherClient)
+        XCTAssertNotNil(model.interruptionMessage)
+
+        model.refreshStatus()
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertNil(model.interruptionMessage)
+
+        // Simulate interruption -> markUnavailable -> fresh prepare() recovery.
+        model.handleInterruption(.videoDeviceNotAvailableWithMultipleForegroundApps)
+        model.markUnavailable("Camera interrupted")
+        XCTAssertNil(model.interruptionMessage)
+
+        await model.prepare()
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertNil(model.interruptionMessage)
+    }
+
     func testAppBundleContainsCameraUsageDescription() throws {
         let description = try XCTUnwrap(
             Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") as? String,

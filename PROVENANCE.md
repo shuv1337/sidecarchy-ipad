@@ -11,7 +11,7 @@ All Swift, Metal, UIKit, SwiftUI, and test code in this repository MUST be autho
 1. [WIRE-PROTOCOL.md](./WIRE-PROTOCOL.md) (owner-authored, facts-only protocol specification in this repository, MIT-licensed),
 2. [vectors/phase0-vectors.json](./vectors/phase0-vectors.json) (shared cross-language test vectors in this repository),
 3. The Sidecarchy architecture specification (`docs/ipad-app-wifi-encryption-spec.md` in `shuv1337/sidecarchy`), and
-4. Official Apple public SDK documentation (`Network`, `Security`, `CryptoKit`, `VideoToolbox`, `CoreMedia`, `CoreVideo`, `Metal`, `QuartzCore`, `SwiftUI`, `UIKit`, `VisionKit`).
+4. Official Apple public SDK documentation (`Network`, `Security`, `CryptoKit`, `VideoToolbox`, `CoreMedia`, `CoreVideo`, `Metal`, `QuartzCore`, `SwiftUI`, `UIKit`, `AVFoundation`).
 
 ## Hard Provenance Rule
 
