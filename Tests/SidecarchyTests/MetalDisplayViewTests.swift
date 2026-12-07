@@ -35,6 +35,21 @@ final class MetalDisplayViewTests: XCTestCase {
         }
     }
 
+    // MARK: Display-link frame rate
+
+    func testDisplayFrameRateRangeTargets120HzProMotion() throws {
+        let range = MetalDisplayView.displayFrameRateRange
+        XCTAssertEqual(range.minimum, 30)
+        XCTAssertEqual(range.maximum, 120)
+        XCTAssertEqual(range.preferred, 120)
+
+        let view = try hostedView(mailbox: FrameMailbox())
+        let linkRange = try XCTUnwrap(view.displayLinkFrameRateRange)
+        XCTAssertEqual(linkRange.minimum, 30)
+        XCTAssertEqual(linkRange.maximum, 120)
+        XCTAssertEqual(linkRange.preferred, 120)
+    }
+
     // MARK: Shared mailbox ownership
 
     func testRetiringViewNeverClearsSharedMailbox() throws {

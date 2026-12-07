@@ -20,6 +20,16 @@ final class USBLoopbackListenerTests: XCTestCase {
         XCTAssertFalse(params.includePeerToPeer)
     }
 
+    func testParametersEnableTCPNoDelayWhilePreservingLoopbackInvariants() throws {
+        let params = USBLoopbackListener.parameters(port: 9000)
+        let tcp = try XCTUnwrap(params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)
+        XCTAssertTrue(tcp.noDelay)
+        XCTAssertEqual(params.requiredInterfaceType, .loopback)
+        XCTAssertEqual(params.requiredLocalEndpoint, .hostPort(host: .ipv4(.loopback), port: 9000))
+        XCTAssertFalse(params.allowLocalEndpointReuse)
+        XCTAssertFalse(params.includePeerToPeer)
+    }
+
     /// Starts a listener, waiting for ready or failure.
     private func start(port: NWEndpoint.Port, recorder: EventRecorder) throws -> (USBLoopbackListener, TransportEvent) {
         let l = USBLoopbackListener(port: port, hello: hello, events: recorder.handler)
