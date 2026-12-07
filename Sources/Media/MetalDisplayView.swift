@@ -18,6 +18,11 @@ import UIKit
 /// The `FrameMailbox` is shared with the session controller, which owns clearing it; this view
 /// only ever takes from it.
 final class MetalDisplayView: UIView {
+    /// Target 120 Hz on ProMotion displays so newly decoded frames present on the next 8.3 ms
+    /// vsync boundary (`tick()` is a cheap `needsRedraw` no-op between frames), while staying
+    /// compatible with 60 Hz iPads.
+    static let displayFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
@@ -51,6 +56,7 @@ final class MetalDisplayView: UIView {
     var framesPresented: UInt64 { presentedFrames }
     var isDisplayLinkPaused: Bool { displayLink?.isPaused ?? true }
     var hasDisplayLink: Bool { displayLink != nil }
+    var displayLinkFrameRateRange: CAFrameRateRange? { displayLink?.preferredFrameRateRange }
     var lastCommittedCommandBuffer: MTLCommandBuffer? { renderer?.lastCommittedCommandBuffer }
 
     init(mailbox: FrameMailbox<DecodedFrame>, device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
@@ -145,7 +151,7 @@ final class MetalDisplayView: UIView {
     private func startDisplayLink() {
         guard displayLink == nil else { return }
         let link = CADisplayLink(target: DisplayLinkProxy(self), selector: #selector(DisplayLinkProxy.tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 60)
+        link.preferredFrameRateRange = Self.displayFrameRateRange
         link.isPaused = isBackgrounded
         link.add(to: .main, forMode: .common)
         displayLink = link

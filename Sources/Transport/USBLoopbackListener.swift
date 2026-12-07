@@ -40,9 +40,12 @@ final class USBLoopbackListener: @unchecked Sendable {
         self.events = events
     }
 
-    /// Loopback-only parameters: required local endpoint `127.0.0.1:<port>`, loopback interface, no reuse.
+    /// Loopback-only low-latency parameters: `TCP_NODELAY`, required local endpoint `127.0.0.1:<port>`,
+    /// loopback interface, no reuse.
     static func parameters(port: NWEndpoint.Port) -> NWParameters {
-        let params = NWParameters.tcp
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
         params.requiredInterfaceType = .loopback
         params.allowLocalEndpointReuse = false

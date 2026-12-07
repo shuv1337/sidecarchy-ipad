@@ -35,6 +35,24 @@ final class MTLSListener: @unchecked Sendable {
     static let alpn = Wire.alpnStreaming
     static let serviceType = "_sidecarchy._tcp"
 
+    /// Low-latency TCP options (`TCP_NODELAY`) so small outbound control, ACK, ping, and input
+    /// frames flush immediately rather than waiting on Nagle's algorithm.
+    static func tcpOptions() -> NWProtocolTCP.Options {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        return tcp
+    }
+
+    static func parameters(tls: NWProtocolTLS.Options, port: NWEndpoint.Port, loopbackOnly: Bool) -> NWParameters {
+        let params = NWParameters(tls: tls, tcp: tcpOptions())
+        params.allowLocalEndpointReuse = false
+        if loopbackOnly {
+            params.requiredInterfaceType = .loopback
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
+        }
+        return params
+    }
+
     static func service(name: String, receiverID: String) -> NWListener.Service {
         NWListener.Service(
             name: PairingNames.device(name), type: serviceType,
@@ -118,12 +136,9 @@ final class MTLSListener: @unchecked Sendable {
                 },
                 pins: { [weak self] in self?.pins ?? PinSet([]) }
             )
-            let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
-            params.allowLocalEndpointReuse = false
+            let params = Self.parameters(tls: tls, port: configuration.port, loopbackOnly: configuration.loopbackOnly)
             let listener: NWListener
             if configuration.loopbackOnly {
-                params.requiredInterfaceType = .loopback
-                params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: configuration.port)
                 listener = try NWListener(using: params)
             } else {
                 listener = try NWListener(using: params, on: configuration.port)

@@ -311,6 +311,25 @@ final class MTLSListenerTests: XCTestCase {
         XCTAssertEqual(c.frames.count, 1, "nothing after hello once stopped")
     }
 
+    // MARK: Transport options (low-latency TCP_NODELAY)
+
+    func testParametersEnableTCPNoDelay() throws {
+        XCTAssertTrue(MTLSListener.tcpOptions().noDelay)
+
+        let params = MTLSListener.parameters(tls: NWProtocolTLS.Options(), port: 9443, loopbackOnly: false)
+        let tcp = try XCTUnwrap(params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)
+        XCTAssertTrue(tcp.noDelay)
+        XCTAssertFalse(params.allowLocalEndpointReuse)
+        XCTAssertNil(params.requiredLocalEndpoint)
+
+        let loopbackParams = MTLSListener.parameters(tls: NWProtocolTLS.Options(), port: 9443, loopbackOnly: true)
+        let loopbackTCP = try XCTUnwrap(loopbackParams.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)
+        XCTAssertTrue(loopbackTCP.noDelay)
+        XCTAssertEqual(loopbackParams.requiredInterfaceType, .loopback)
+        XCTAssertEqual(loopbackParams.requiredLocalEndpoint, .hostPort(host: .ipv4(.loopback), port: 9443))
+        XCTAssertFalse(loopbackParams.allowLocalEndpointReuse)
+    }
+
     // MARK: Pre-authentication limits (Rev 3: 4 pending handshakes, 5 s deadline)
 
     func testDefaultsMatchRev3Limits() {
