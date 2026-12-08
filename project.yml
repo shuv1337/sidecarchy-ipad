@@ -10,7 +10,7 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     ENABLE_USER_SCRIPT_SANDBOXING: YES
-    MARKETING_VERSION: "0.0.1"
+    MARKETING_VERSION: "0.2.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
   Sidecarchy:
@@ -18,6 +18,10 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+        excludes:
+          - App/Assets.xcassets
+      - path: Sources/App/Assets.xcassets
+        buildPhase: resources
     info:
       path: Sources/App/Info.plist
       properties:
@@ -51,6 +55,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Sidecarchy
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: NO
   SidecarchyTests:
     type: bundle.unit-test
